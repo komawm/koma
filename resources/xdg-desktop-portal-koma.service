@@ -2,6 +2,7 @@
 Description=Portal service (Koma Wayland compositor implementation)
 PartOf=graphical-session.target
 After=graphical-session.target
+X-RestartIfChanged=false
 
 [Service]
 Type=dbus
