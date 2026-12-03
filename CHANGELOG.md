@@ -6,6 +6,17 @@ incubation versions; `v0.1.0` will be the first independently accepted product
 release. A `0.0.x` tag is a development prerelease and does not claim a working
 desktop, hardware support, or security guarantees.
 
+## [0.0.16] - 2026-12-03
+
+### Fixed
+
+- **A parked `special:` overlay no longer dims the workspace beneath it**:
+  `dismiss_on_click = false` keeps the overlay on screen while the user clicks and types into the
+  windows underneath, but it still painted the modal scrim over the whole output, leaving the
+  desktop permanently dimmed behind a parked panel (Waydroid's `Mod + Y` window). Both render
+  backends now gate `append_scratchpad_dim_scrim` on `KomaState::scratchpad_scrim_enabled`; the
+  default modal overlay keeps its scrim.
+
 ## [0.0.15] - 2026-12-03
 
 ### Added
