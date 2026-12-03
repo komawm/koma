@@ -659,11 +659,13 @@ pub fn render_winit_frame(state: &mut KomaState) -> anyhow::Result<()> {
                     Some(&mut winit_state.decoration_cache),
                 );
                 elements.extend(sp_elems);
-                append_scratchpad_dim_scrim(
-                    viewport,
-                    Some(&mut winit_state.decoration_cache),
-                    &mut elements,
-                );
+                if state.scratchpad_scrim_enabled() {
+                    append_scratchpad_dim_scrim(
+                        viewport,
+                        Some(&mut winit_state.decoration_cache),
+                        &mut elements,
+                    );
+                }
             }
 
             if let Some(ws) = state.workspaces.get(&out_ws_id)

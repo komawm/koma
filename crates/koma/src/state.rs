@@ -4271,6 +4271,20 @@ impl KomaState {
         self.overlay_click_focus = None;
     }
 
+    /// `true` when the open `special:` overlay should dim the workspace drawn beneath it.
+    ///
+    /// A modal overlay (the default, `dismiss_on_click = true`) dims what it covers because the
+    /// workspace under it is not interactive until the overlay closes. An overlay that opted out
+    /// stays parked while the user clicks and types into the windows underneath, so dimming them
+    /// would advertise an inactivity the overlay does not enforce.
+    #[must_use]
+    pub(crate) fn scratchpad_scrim_enabled(&self) -> bool {
+        self.active_special_ws_id
+            .as_ref()
+            .and_then(|special_id| self.workspaces.get(special_id))
+            .is_none_or(|ws| ws.dismiss_on_click)
+    }
+
     /// Activates and raises the resolved `win_id` of `hit_ws_id` (click focus and
     /// `follow_mouse = normal` share this path so both always agree).
     pub(crate) fn activate_window_hit(

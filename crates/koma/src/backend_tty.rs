@@ -2682,11 +2682,13 @@ fn render_single_drm_surface(
                 Some(&mut surface.decoration_cache),
             );
             elements.extend(sp_elems);
-            append_scratchpad_dim_scrim(
-                viewport,
-                Some(&mut surface.decoration_cache),
-                &mut elements,
-            );
+            if state.scratchpad_scrim_enabled() {
+                append_scratchpad_dim_scrim(
+                    viewport,
+                    Some(&mut surface.decoration_cache),
+                    &mut elements,
+                );
+            }
         }
 
         if let Some(ws) = state.workspaces.get(&out_ws_id)

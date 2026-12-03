@@ -8778,6 +8778,10 @@ fn scratchpad_overlay_dismiss_on_click_opt_out_keeps_overlay_until_workspace_swi
         !env.state.workspaces[&sp_id].dismiss_on_click,
         "dismiss_on_click = false must reach WorkspaceState"
     );
+    assert!(
+        !env.state.scratchpad_scrim_enabled(),
+        "a parked overlay must not dim the workspace the user is still working in"
+    );
 
     // A point that hits the window *under* the overlay, never the overlay's own window.
     let click = (10..1600)
@@ -8819,6 +8823,10 @@ fn scratchpad_overlay_dismiss_on_click_opt_out_keeps_overlay_until_workspace_swi
     assert!(
         env.state.workspaces[&sp_id].dismiss_on_click,
         "the reload owns the flag and must restore the default"
+    );
+    assert!(
+        env.state.scratchpad_scrim_enabled(),
+        "the default modal overlay keeps its dim scrim"
     );
 
     env.state.focus_window_at_point(click);
