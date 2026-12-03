@@ -2299,9 +2299,31 @@ pub fn execute_action_descriptor(
                 x: state.pointer_location.x,
                 y: state.pointer_location.y,
             };
+            let border_inset = {
+                let border = &state.lua_sandbox.config_snapshot().appearance.border;
+                if border.enabled {
+                    (border.width.max(0.0) * 2.0).round() as u32
+                } else {
+                    0
+                }
+            };
             let now_ms = state.elapsed_ms();
-            if let Some(ws) = state.workspaces.get_mut(&ws_id) {
-                ws.toggle_floating(win_id, pref, Some(cursor), now_ms);
+            if let Some(ws) = state.workspaces.get_mut(&ws_id)
+                && ws.toggle_floating(win_id, pref, Some(cursor), now_ms) == Some(true)
+                && let Some(hints) = ws.size_hints(win_id)
+                && (hints.min_w > 0 || hints.min_h > 0)
+            {
+                let min_outer_w = if hints.min_w > 0 {
+                    hints.min_w.saturating_add(border_inset)
+                } else {
+                    0
+                };
+                let min_outer_h = if hints.min_h > 0 {
+                    hints.min_h.saturating_add(border_inset)
+                } else {
+                    0
+                };
+                let _ = ws.ensure_floating_min_outer_size(win_id, min_outer_w, min_outer_h);
             }
             state.sync_workspace_geometries(&ws_id);
             state.focus_active_deck_window();

@@ -163,6 +163,38 @@ impl WorkspaceState {
         self.size_hints.get(&win_id).copied()
     }
 
+    /// Predicts the exact `LogicalRect` a newly tiled window will receive in this workspace's
+    /// active layout without mutating layout state.
+    #[must_use]
+    pub fn predict_initial_tiled_rect(
+        &self,
+        cursor_pos: Option<LogicalPoint>,
+        default_column_width: Option<PresetColumnWidth>,
+    ) -> LogicalRect {
+        match self.layout_mode {
+            LayoutMode::Dwindle => {
+                self.dwindle
+                    .predict_insert_rect(self.viewport, self.focused_window, cursor_pos)
+            }
+            LayoutMode::Scrolling => self
+                .scrolling
+                .predict_new_column_rect(default_column_width, self.viewport),
+            LayoutMode::Deck => self.maximized_rect(),
+        }
+    }
+
+    /// Ensures a floating window's outer frame is at least `(min_outer_w, min_outer_h)` (clamped
+    /// to the workspace work area) so clients with a minimum width/height fit cleanly when floated.
+    pub fn ensure_floating_min_outer_size(
+        &mut self,
+        win_id: WindowId,
+        min_outer_w: u32,
+        min_outer_h: u32,
+    ) -> bool {
+        self.floating
+            .ensure_min_size(win_id, min_outer_w, min_outer_h, self.viewport)
+    }
+
     /// Currently active/focused window in this workspace (across both `FloatingStack` and Tiled).
     #[must_use]
     pub fn active_window(&self) -> Option<WindowId> {
@@ -432,10 +464,22 @@ impl WorkspaceState {
             let _ = self.dwindle.remove(win_id, self.viewport);
             let _ = self.scrolling.remove(win_id, self.viewport, now_ms);
             let _ = self.deck.remove(win_id);
+            let effective_pref = match (preferred_size, self.size_hints.get(&win_id)) {
+                (Some((pw, ph)), Some(h)) => Some((pw.max(h.min_w), ph.max(h.min_h))),
+                (None, Some(h)) if h.min_w > 0 || h.min_h > 0 => Some((h.min_w, h.min_h)),
+                (pref, _) => pref,
+            };
             let rect = self
                 .floating
-                .default_centered_rect(self.viewport, preferred_size);
+                .default_centered_rect(self.viewport, effective_pref);
             self.floating.push_top(win_id, rect);
+            if let Some(h) = self.size_hints.get(&win_id).copied()
+                && (h.min_w > 0 || h.min_h > 0)
+            {
+                let _ = self
+                    .floating
+                    .ensure_min_size(win_id, h.min_w, h.min_h, self.viewport);
+            }
             self.focused_window = Some(win_id);
             Some(true)
         } else {
@@ -1600,5 +1644,42 @@ mod tests {
         let targets = ws.compute_animation_target_geometries();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].1.w, 720);
+    }
+
+    #[test]
+    fn issue_143_floating_min_size_expansion_and_toggle_floating_fit_within_work_area() {
+        let vp = LogicalViewport::new(1440, 900, 1.0).with_work_area_zone(0, 32, 1440, 868);
+        let mut ws = WorkspaceState::new(
+            WorkspaceId::new("ws_01"),
+            "1",
+            SeatId::new("seat0"),
+            vp,
+            PresentationTarget::Physical(OutputId::new("DP-1")),
+            LayoutMode::Dwindle,
+            0,
+        );
+
+        let w1 = WindowId::new(1, 1);
+        let qq = WindowId::new(2, 1);
+        ws.insert_window(w1, false, None, None, None, None, false, true, 0);
+        ws.insert_window(qq, false, None, None, None, None, false, true, 1);
+        assert!(ws.set_size_hints(qq, SizeHints::new(1100, 650, 0, 0)));
+
+        // Toggling QQ to floating with a smaller initial preferred size must still open at least
+        // `min_size` (1100x650) inside the work area.
+        assert_eq!(
+            ws.toggle_floating(qq, Some((700, 500)), None, 2),
+            Some(true)
+        );
+        let float_rect = ws.floating.rect_of(qq).expect("qq floating rect");
+        assert!(
+            float_rect.w >= 1100 && float_rect.h >= 650,
+            "rect={float_rect:?}"
+        );
+        assert!(ws.ensure_floating_min_outer_size(qq, 1104, 654));
+        let outer = ws.floating.rect_of(qq).expect("expanded qq rect");
+        assert!(outer.w >= 1104 && outer.h >= 654);
+        assert!(outer.x >= 0 && outer.x + outer.w as i32 <= 1440);
+        assert!(outer.y >= 32 && outer.y + outer.h as i32 <= 900);
     }
 }

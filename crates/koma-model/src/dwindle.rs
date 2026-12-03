@@ -503,6 +503,151 @@ impl DwindleTree {
         )
     }
 
+    /// Predicts the exact gapped `LogicalRect` a newly tiled window will receive upon insertion
+    /// without mutating the tree, so `send_initial_configure` can hand clients (such as Electron /
+    /// Linux QQ) their real tile dimensions before they allocate their first buffer.
+    #[must_use]
+    pub fn predict_insert_rect(
+        &self,
+        viewport: LogicalViewport,
+        focused_win: Option<WindowId>,
+        cursor_pos: Option<LogicalPoint>,
+    ) -> LogicalRect {
+        let work = self.work_area(viewport);
+        let opening_on_id = if !self.config.use_active_for_splits {
+            if let Some(pt) = cursor_pos {
+                self.leaf_at_or_closest(pt)
+            } else {
+                focused_win
+                    .and_then(|fw| self.win_to_leaf.get(&fw).copied())
+                    .or_else(|| self.root.and_then(|r| self.first_leaf_id_under(r)))
+            }
+        } else {
+            focused_win
+                .and_then(|fw| self.win_to_leaf.get(&fw).copied())
+                .or_else(|| cursor_pos.and_then(|pt| self.leaf_at_or_closest(pt)))
+                .or_else(|| self.root.and_then(|r| self.first_leaf_id_under(r)))
+        };
+        let Some(target_leaf_id) = opening_on_id else {
+            return work;
+        };
+        let Some(target_node) = self.nodes.get(&target_leaf_id) else {
+            return work;
+        };
+        let target_box = target_node.raw_box;
+        let mult = self.config.split_width_multiplier.max(0.1);
+        let default_side_by_side = f64::from(target_box.w) > f64::from(target_box.h) * mult;
+        let mut split_top = !default_side_by_side;
+        let new_first: bool;
+
+        let resolved_dir = if self.config.smart_split {
+            let cursor = cursor_pos.unwrap_or(LogicalPoint {
+                x: f64::from(target_box.x) + f64::from(target_box.w) * 0.75,
+                y: f64::from(target_box.y) + f64::from(target_box.h) * 0.75,
+            });
+            Some(four_triangle_quadrant(target_box, cursor))
+        } else {
+            None
+        };
+
+        if let Some(dir) = resolved_dir {
+            match dir {
+                CardinalDir::Left => {
+                    split_top = false;
+                    new_first = true;
+                }
+                CardinalDir::Right => {
+                    split_top = false;
+                    new_first = false;
+                }
+                CardinalDir::Up => {
+                    split_top = true;
+                    new_first = true;
+                }
+                CardinalDir::Down => {
+                    split_top = true;
+                    new_first = false;
+                }
+            }
+        } else if self.config.force_split == 0 {
+            if let Some(cursor) = cursor_pos {
+                if default_side_by_side {
+                    new_first = cursor.x < f64::from(target_box.x) + f64::from(target_box.w) * 0.5;
+                } else {
+                    new_first = cursor.y < f64::from(target_box.y) + f64::from(target_box.h) * 0.5;
+                }
+            } else {
+                new_first = false;
+            }
+        } else {
+            new_first = self.config.force_split == 1;
+        }
+
+        let gap_left_parent = target_box.x > work.x;
+        let gap_right_parent = target_box.x + (target_box.w as i32) < work.x + work.w as i32;
+        let gap_top_parent = target_box.y > work.y;
+        let gap_bottom_parent = target_box.y + (target_box.h as i32) < work.y + work.h as i32;
+        let ratio = self
+            .config
+            .default_split_ratio
+            .clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+
+        let (child_raw, gl, gr, gt, gb) = if !split_top {
+            let (first_w, second_w) = partition_split_axis(target_box.w, ratio, None);
+            if new_first {
+                (
+                    LogicalRect::new(target_box.x, target_box.y, first_w, target_box.h),
+                    gap_left_parent,
+                    true,
+                    gap_top_parent,
+                    gap_bottom_parent,
+                )
+            } else {
+                (
+                    LogicalRect::new(
+                        target_box.x + first_w as i32,
+                        target_box.y,
+                        second_w,
+                        target_box.h,
+                    ),
+                    true,
+                    gap_right_parent,
+                    gap_top_parent,
+                    gap_bottom_parent,
+                )
+            }
+        } else {
+            let (first_h, second_h) = partition_split_axis(target_box.h, ratio, None);
+            if new_first {
+                (
+                    LogicalRect::new(target_box.x, target_box.y, target_box.w, first_h),
+                    gap_left_parent,
+                    gap_right_parent,
+                    gap_top_parent,
+                    true,
+                )
+            } else {
+                (
+                    LogicalRect::new(
+                        target_box.x,
+                        target_box.y + first_h as i32,
+                        target_box.w,
+                        second_h,
+                    ),
+                    gap_left_parent,
+                    gap_right_parent,
+                    true,
+                    gap_bottom_parent,
+                )
+            }
+        };
+
+        let (il, ir, it, ib) = self.gap_insets(gl, gr, gt, gb);
+        let vis_w = (child_raw.w as i32 - il - ir).max(1) as u32;
+        let vis_h = (child_raw.h as i32 - it - ib).max(1) as u32;
+        LogicalRect::new(child_raw.x + il, child_raw.y + it, vis_w, vis_h)
+    }
+
     /// Inserts `win_id` into the Dwindle tree (`CDwindleAlgorithm::addTarget`), enforcing the
     /// `max_size` auto-float check (`DwindleAlgorithm.cpp` lines 104-110), `smart_split` 4-triangle
     /// cursor slope, `force_split`, and `use_active_for_splits`.
@@ -1910,6 +2055,53 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn issue_143_predict_insert_rect_matches_actual_insert_across_splits_and_gaps() {
+        for outer_gap in [0_u32, 10, 16] {
+            let cfg = DwindleConfig {
+                force_split: 2,
+                outer_gap,
+                inner_gap: 6,
+                ..DwindleConfig::default()
+            };
+            let vp = LogicalViewport::new(1920, 1080, 1.0);
+            let mut tree = DwindleTree::new(cfg);
+
+            let w1 = WindowId::new(1, 1);
+            let pred1 = tree.predict_insert_rect(vp, None, None);
+            let actual1 = match tree.insert(w1, vp, None, None, None, None) {
+                DwindleInsertOutcome::Tiled(r) => r,
+                DwindleInsertOutcome::DowngradeToFloating { .. } => panic!("expected tiled w1"),
+            };
+            assert_eq!(
+                pred1, actual1,
+                "sole window prediction mismatch (outer_gap={outer_gap})"
+            );
+
+            let w2 = WindowId::new(2, 1);
+            let pred2 = tree.predict_insert_rect(vp, Some(w1), None);
+            let actual2 = match tree.insert(w2, vp, Some(w1), None, None, None) {
+                DwindleInsertOutcome::Tiled(r) => r,
+                DwindleInsertOutcome::DowngradeToFloating { .. } => panic!("expected tiled w2"),
+            };
+            assert_eq!(
+                pred2, actual2,
+                "2nd window split prediction mismatch (outer_gap={outer_gap})"
+            );
+
+            let w3 = WindowId::new(3, 1);
+            let pred3 = tree.predict_insert_rect(vp, Some(w2), None);
+            let actual3 = match tree.insert(w3, vp, Some(w2), None, None, None) {
+                DwindleInsertOutcome::Tiled(r) => r,
+                DwindleInsertOutcome::DowngradeToFloating { .. } => panic!("expected tiled w3"),
+            };
+            assert_eq!(
+                pred3, actual3,
+                "3rd window nested split prediction mismatch (outer_gap={outer_gap})"
+            );
         }
     }
 }
