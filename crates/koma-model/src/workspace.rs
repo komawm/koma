@@ -64,6 +64,11 @@ pub struct WorkspaceState {
     /// (`koma.workspace({ persistent = true })`). Empty workspaces are hidden by default so a bar
     /// lists only the workspaces actually in use instead of the whole configured strip.
     pub persistent: bool,
+    /// Whether a pointer click on a window outside this `special:` overlay dismisses it
+    /// (`Hyprland` semantics) or leaves it drawn and only moves keyboard focus
+    /// (`koma.workspace({ dismiss_on_click = false })`). Always `true` for normal workspaces,
+    /// which no overlay consults.
+    pub dismiss_on_click: bool,
     /// Per-window `xdg_toplevel` min/max size constraints, applied to every tiled geometry this
     /// workspace reports (see [`SizeHints`]). Floating windows keep their own placement.
     size_hints: BTreeMap<WindowId, SizeHints>,
@@ -125,6 +130,7 @@ impl WorkspaceState {
             lease: WorkspaceLease::default(),
             frame_clock: AdaptiveFrameClock::new(is_headed, FrameClockConfig::default(), now_ms),
             persistent: false,
+            dismiss_on_click: true,
             size_hints: BTreeMap::new(),
         }
     }

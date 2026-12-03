@@ -891,9 +891,10 @@ fn reconcile_declarative_workspaces(
             {
                 existing.presentation = PresentationTarget::Physical(out_id.clone());
             }
-            // The reload owns the opt-out flag, so flipping `persistent` in `init.lua` takes
-            // effect without restarting the compositor.
+            // The reload owns the opt-out flags, so flipping `persistent` or `dismiss_on_click` in
+            // `init.lua` takes effect without restarting the compositor.
             existing.persistent = spec.persistent;
+            existing.dismiss_on_click = spec.dismiss_on_click;
             if !sync_ids.contains(&existing_id) {
                 sync_ids.push(existing_id);
             }
@@ -950,6 +951,7 @@ fn reconcile_declarative_workspaces(
         ws.dwindle.config = d_cfg;
         ws.scrolling.update_config(s_cfg, spec.viewport, now_ms);
         ws.persistent = spec.persistent;
+        ws.dismiss_on_click = spec.dismiss_on_click;
 
         state
             .vseats

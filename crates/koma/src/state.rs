@@ -937,6 +937,15 @@ pub struct KomaState {
     pub active_ws_id: WorkspaceId,
     /// Optional `special:<name>` Scratchpad overlay workspace currently visible above `active_ws_id`!
     pub active_special_ws_id: Option<WorkspaceId>,
+    /// Keyboard-focus override for a click that landed on a window *under* an open `special:`
+    /// overlay whose workspace sets `dismiss_on_click = false`.
+    ///
+    /// The overlay stays drawn, so the effective interactive workspace is still the overlay and
+    /// [`Self::focused_window_id`] would otherwise bounce the keyboard back to the overlay window
+    /// the moment the user clicks a background window. Honored only while an overlay is open and
+    /// only for a window that is not on the overlay; dropped when the overlay closes, when the
+    /// overlay itself is clicked, or when a window is activated explicitly.
+    pub overlay_click_focus: Option<WindowId>,
     pub workspaces: HashMap<WorkspaceId, WorkspaceState>,
     pub vseats: HashMap<SeatId, VirtualSeatLedger>,
     pub rules: WindowRuleEngine,
@@ -1210,6 +1219,7 @@ impl KomaState {
             output_safe_areas: HashMap::new(),
             active_ws_id,
             active_special_ws_id: None,
+            overlay_click_focus: None,
             workspaces,
             vseats,
             rules: WindowRuleEngine::new(),
@@ -1354,6 +1364,7 @@ impl KomaState {
         // An empty `special:` overlay is hidden from bars unless it opts in, like any other
         // workspace; scratchpads are created on first use and stay listed while they hold windows.
         ws.persistent = matching_spec.is_some_and(|s| s.persistent);
+        ws.dismiss_on_click = matching_spec.is_none_or(|s| s.dismiss_on_click);
 
         self.vseats
             .insert(vseat_id.clone(), VirtualSeatLedger::new(vseat_id));
@@ -1457,6 +1468,7 @@ impl KomaState {
         // `persistent = true` is the opt-out from hiding empty workspaces in `ext-workspace-v1`
         // bars; it must be applied at creation so a never-used workspace stays listed.
         ws.persistent = matching_spec.is_some_and(|s| s.persistent);
+        ws.dismiss_on_click = matching_spec.is_none_or(|s| s.dismiss_on_click);
 
         self.vseats
             .insert(vseat_id.clone(), VirtualSeatLedger::new(vseat_id));
@@ -2112,7 +2124,7 @@ impl KomaState {
         // Compare the *effective interactive* workspace, so dismissing a `special:` overlay over
         // the target workspace still emits its activation event.
         let prev_effective = self.effective_interactive_ws_id();
-        self.active_special_ws_id = None;
+        self.dismiss_special_overlay();
         self.focused_output_name = Some(target_name.to_owned());
         let ws_id = self.ensure_initial_workspace_for_output(&target_out);
         self.active_ws_id = ws_id.clone();
@@ -2191,7 +2203,7 @@ impl KomaState {
         self.cancel_keybind_repeat_for_external_change("workspace_change");
         self.break_active_pointer_constraints();
         if is_special {
-            self.active_special_ws_id = Some(ws_id.clone());
+            self.show_special_overlay(ws_id.clone());
             self.focus_active_deck_window();
             self.reconcile_idle_inhibitors();
             self.sync_foreign_toplevels();
@@ -2213,7 +2225,7 @@ impl KomaState {
             return self.focus_output(&hosting_out);
         }
 
-        self.active_special_ws_id = None;
+        self.dismiss_special_overlay();
         let prev_ws_id = self.active_ws_id.clone();
         self.active_ws_id = ws_id.clone();
         let mut switched_out: Option<String> = None;
@@ -3362,6 +3374,17 @@ impl KomaState {
     #[must_use]
     pub fn focused_window_id(&self) -> Option<WindowId> {
         let ws_id = self.effective_interactive_ws_id();
+        // A click under a `dismiss_on_click = false` overlay keeps the overlay drawn but must keep
+        // the keyboard on the window that was clicked, not on the overlay's active window.
+        if let Some(win_id) = self.overlay_click_focus
+            && let Some(special_id) = &self.active_special_ws_id
+            && self
+                .mapped_windows
+                .iter()
+                .any(|m| m.win_id == win_id && !m.is_minimized && &m.ws_id != special_id)
+        {
+            return Some(win_id);
+        }
         if let Some(win_id) = self.pointer_focus_window
             && self
                 .mapped_windows
@@ -3525,9 +3548,10 @@ impl KomaState {
         let active_id = self.focused_window_id();
         for mapped in &self.mapped_windows {
             if let Some(toplevel) = mapped.window.toplevel() {
-                let is_active = mapped.ws_id == target_ws_id
-                    && Some(mapped.win_id) == active_id
-                    && !mapped.is_minimized;
+                // `active_id` already resolves against the effective workspace, except when a click
+                // under a non-dismissing overlay owns keyboard focus (`overlay_click_focus`); that
+                // window must read as activated too, so do not re-check the workspace here.
+                let is_active = Some(mapped.win_id) == active_id && !mapped.is_minimized;
                 let changed = toplevel.with_pending_state(|st| {
                     let was = st.states.contains(xdg_toplevel::State::Activated);
                     if was == is_active {
@@ -4213,6 +4237,40 @@ impl KomaState {
         }
     }
 
+    /// Returns `true` when a pointer interaction that lands on `hit_ws_id` must close the open
+    /// `special:` overlay.
+    ///
+    /// `Hyprland` semantics dismiss the overlay on any click outside it. A workspace opts out with
+    /// `koma.workspace({ name = "special:x", dismiss_on_click = false })`: the click still focuses
+    /// and raises the window beneath the overlay, but the overlay stays drawn. Workspace switches
+    /// (`focus_workspace`, `focus_output`) and programmatic activation still dismiss it.
+    #[must_use]
+    pub(crate) fn special_overlay_dismissed_by_pointer(&self, hit_ws_id: &WorkspaceId) -> bool {
+        self.active_special_ws_id
+            .as_ref()
+            .is_some_and(|special_id| {
+                special_id != hit_ws_id
+                    && self
+                        .workspaces
+                        .get(special_id)
+                        .is_none_or(|ws| ws.dismiss_on_click)
+            })
+    }
+
+    /// Opens `ws_id` as the visible `special:` overlay and drops any keyboard-focus override left
+    /// over from a previous overlay session.
+    pub(crate) fn show_special_overlay(&mut self, ws_id: WorkspaceId) {
+        self.active_special_ws_id = Some(ws_id);
+        self.overlay_click_focus = None;
+    }
+
+    /// Closes the open `special:` overlay and drops the keyboard-focus override that kept focus on
+    /// a window beneath it.
+    pub(crate) fn dismiss_special_overlay(&mut self) {
+        self.active_special_ws_id = None;
+        self.overlay_click_focus = None;
+    }
+
     /// Activates and raises the resolved `win_id` of `hit_ws_id` (click focus and
     /// `follow_mouse = normal` share this path so both always agree).
     pub(crate) fn activate_window_hit(
@@ -4226,9 +4284,16 @@ impl KomaState {
         let now_ms = self.elapsed_ms();
         self.focused_ondemand_layer = None;
         self.pointer_focus_window = None;
-        if self.active_special_ws_id.as_ref() != Some(hit_ws_id) {
-            self.active_special_ws_id = None;
+        if self.special_overlay_dismissed_by_pointer(hit_ws_id) {
+            self.dismiss_special_overlay();
         }
+        // A click under an overlay that survives (`dismiss_on_click = false`) hands the keyboard to
+        // the clicked window; clicking the overlay itself clears the override again.
+        self.overlay_click_focus = self
+            .active_special_ws_id
+            .as_ref()
+            .is_some_and(|special_id| special_id != hit_ws_id)
+            .then_some(win_id);
         if let Some(hit_out) = self.output_at_point_strict(global_pos) {
             let hit_out_name = hit_out.name();
             self.focused_output_name = Some(hit_out_name.clone());
@@ -6219,19 +6284,21 @@ impl KomaState {
         {
             m.is_minimized = false;
         }
+        // Explicit activation always wins over a click-under-overlay focus override.
+        self.overlay_click_focus = None;
 
         if let Some(ws) = self.workspaces.get(&ws_id) {
             if ws.is_special {
-                self.active_special_ws_id = Some(ws_id.clone());
+                self.show_special_overlay(ws_id.clone());
             } else if matches!(ws.presentation, PresentationTarget::Physical(_))
                 && self.active_ws_id != ws_id
             {
-                self.active_special_ws_id = None;
+                self.dismiss_special_overlay();
                 self.active_ws_id = ws_id.clone();
             } else if self.active_special_ws_id.is_some()
                 && self.active_special_ws_id.as_ref() != Some(&ws_id)
             {
-                self.active_special_ws_id = None;
+                self.dismiss_special_overlay();
             }
         }
 
