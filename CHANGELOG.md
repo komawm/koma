@@ -6,6 +6,28 @@ incubation versions; `v0.1.0` will be the first independently accepted product
 release. A `0.0.x` tag is a development prerelease and does not claim a working
 desktop, hardware support, or security guarantees.
 
+## [0.0.15] - 2026-12-03
+
+### Added
+
+- **Per-workspace `dismiss_on_click = false` for `special:` overlays** (`komawm/koma#149`):
+  keeps a Scratchpad drawn when a click lands on a window outside it, focusing and raising that
+  window and moving keyboard focus with it (`overlay_click_focus`) instead of hiding the overlay —
+  the shape a parked panel like Waydroid's `Mod + Y` window needs. Workspace switches,
+  `scratchpad.toggle`, the non-silent `scratchpad.move_window` and `win.activate` still dismiss it.
+  The flag defaults to `true` (Hyprland semantics) and is reapplied on config reload.
+
+### Fixed
+
+- **NixOS no longer kills the running session on `nixos-rebuild switch`** (`komawm/koma#141`):
+  `koma.service` and `xdg-desktop-portal-koma.service` ship `X-RestartIfChanged=false`, so a
+  rebuild triggered by any unit change stops terminating the active compositor session and
+  dropping the user back to SDDM.
+- **Lua config paths with `..` or a symlinked parent directory** (`komawm/koma#144`):
+  resolves the config file path through the filesystem before Lua applies its lexical rules, so a
+  symlinked config directory or a `foo/../bar` argument resolves to the file the user meant instead
+  of a path the compositor then fails to open.
+
 ## [0.0.14] - 2026-11-25
 
 ### Fixed
