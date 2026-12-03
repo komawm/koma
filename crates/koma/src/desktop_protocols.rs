@@ -31,7 +31,7 @@ use smithay::{
         pointer_constraints::{
             ConstraintRemove, PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
         },
-        shell::xdg::{ToplevelSurface, decoration::XdgDecorationHandler},
+        shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData, decoration::XdgDecorationHandler},
         shm,
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -77,17 +77,33 @@ pub struct ActivationTokenPolicy {
     pub created_at: Instant,
 }
 
+fn maybe_send_decoration_configure(state: &KomaState, toplevel: &ToplevelSurface) {
+    if !state.is_toplevel_configured(toplevel.wl_surface()) {
+        return;
+    }
+    let needs_initial_deco = with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .is_some_and(|attrs| !attrs.lock().unwrap().initial_decoration_configure_sent)
+    });
+    if needs_initial_deco {
+        toplevel.send_configure();
+    } else if toplevel.has_pending_changes()
+        && crate::state::toplevel_has_no_unacked_configures(toplevel)
+    {
+        toplevel.send_pending_configure();
+    }
+}
+
 impl XdgDecorationHandler for KomaState {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        let already_configured = self.is_toplevel_configured(toplevel.wl_surface());
         let default_mode = DecorationMode::ServerSide;
         toplevel.with_pending_state(|s| {
             s.decoration_mode = Some(default_mode);
         });
         self.record_toplevel_decoration_mode(toplevel.wl_surface(), default_mode);
-        if already_configured {
-            toplevel.send_configure();
-        }
+        maybe_send_decoration_configure(self, &toplevel);
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
@@ -99,9 +115,7 @@ impl XdgDecorationHandler for KomaState {
             s.decoration_mode = Some(chosen);
         });
         self.record_toplevel_decoration_mode(toplevel.wl_surface(), chosen);
-        if self.is_toplevel_configured(toplevel.wl_surface()) {
-            toplevel.send_configure();
-        }
+        maybe_send_decoration_configure(self, &toplevel);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
@@ -109,9 +123,7 @@ impl XdgDecorationHandler for KomaState {
             s.decoration_mode = Some(DecorationMode::ServerSide);
         });
         self.record_toplevel_decoration_mode(toplevel.wl_surface(), DecorationMode::ServerSide);
-        if self.is_toplevel_configured(toplevel.wl_surface()) {
-            toplevel.send_configure();
-        }
+        maybe_send_decoration_configure(self, &toplevel);
     }
 }
 
