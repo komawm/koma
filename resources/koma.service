@@ -5,6 +5,7 @@ BindsTo=graphical-session.target
 Before=graphical-session.target
 Wants=graphical-session-pre.target
 After=graphical-session-pre.target
+X-RestartIfChanged=false
 
 # Pull in XDG autostart user units after WAYLAND_DISPLAY and DISPLAY are imported
 Wants=xdg-desktop-autostart.target
