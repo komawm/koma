@@ -8732,6 +8732,116 @@ fn issue_132_scratchpad_scene_remains_visible_while_backend_is_taken_for_render(
 }
 
 #[test]
+fn scratchpad_overlay_dismiss_on_click_opt_out_keeps_overlay_until_workspace_switch() {
+    let mut env = ClientEnv::new();
+    let lua_src = r#"
+        koma.workspace({ name = "special:magic", dismiss_on_click = false })
+    "#;
+    crate::config_watcher::reload_from_lua_source(
+        &mut env.state,
+        std::path::Path::new("/tmp/init.lua"),
+        std::path::Path::new("/tmp"),
+        lua_src,
+        false,
+    )
+    .expect("apply scratchpad dismiss_on_click opt-out");
+    env.pump();
+
+    let base_ws = env.state.active_ws_id.clone();
+    let (_s1, _xs1, _tl1) = env.spawn_window("BaseWin", "org.koma.base");
+    let (_s2, _xs2, _tl2) = env.spawn_window("PadWin", "org.koma.pad");
+    env.pump();
+    let base_win = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.app_id == "org.koma.base")
+        .expect("base window mapped")
+        .win_id;
+
+    // `silent = false` moves the active window into `special:magic` and opens the overlay.
+    crate::keybind_dispatcher::execute_action_descriptor(
+        &mut env.state,
+        ActionDescriptor::ScratchpadMoveWindow {
+            name: None,
+            silent: false,
+        },
+        false,
+    );
+    env.pump();
+    let sp_id = env
+        .state
+        .active_special_ws_id
+        .clone()
+        .expect("non-silent move opens the scratchpad overlay");
+    assert!(
+        !env.state.workspaces[&sp_id].dismiss_on_click,
+        "dismiss_on_click = false must reach WorkspaceState"
+    );
+
+    // A point that hits the window *under* the overlay, never the overlay's own window.
+    let click = (10..1600)
+        .step_by(10)
+        .flat_map(|x| {
+            (10..1000)
+                .step_by(10)
+                .map(move |y| Point::from((f64::from(x), f64::from(y))))
+        })
+        .find(|point| {
+            env.state
+                .hit_test_visible_surface(*point)
+                .is_some_and(|(win, ws, _, _)| win == base_win && ws == base_ws)
+        })
+        .expect("a point of the base window must stay reachable around the overlay");
+
+    env.state.focus_window_at_point(click);
+    assert_eq!(
+        env.state.active_special_ws_id.as_ref(),
+        Some(&sp_id),
+        "clicking outside the overlay must keep it drawn when dismiss_on_click = false"
+    );
+    assert_eq!(
+        env.state.focused_window_id(),
+        Some(base_win),
+        "the click must still focus the window beneath the overlay"
+    );
+
+    // Switching back to the default (Hyprland) semantics restores dismiss-on-click on reload.
+    crate::config_watcher::reload_from_lua_source(
+        &mut env.state,
+        std::path::Path::new("/tmp/init.lua"),
+        std::path::Path::new("/tmp"),
+        r#"koma.workspace({ name = "special:magic" })"#,
+        false,
+    )
+    .expect("reload scratchpad defaults");
+    env.pump();
+    assert!(
+        env.state.workspaces[&sp_id].dismiss_on_click,
+        "the reload owns the flag and must restore the default"
+    );
+
+    env.state.focus_window_at_point(click);
+    assert!(
+        env.state.active_special_ws_id.is_none(),
+        "the default semantics still dismiss the overlay on an outside click"
+    );
+
+    // Even with the opt-out, a workspace switch dismisses the overlay.
+    crate::keybind_dispatcher::execute_action_descriptor(
+        &mut env.state,
+        ActionDescriptor::ScratchpadToggle(None),
+        false,
+    );
+    assert_eq!(env.state.active_special_ws_id.as_ref(), Some(&sp_id));
+    env.state.focus_workspace(&base_ws);
+    assert!(
+        env.state.active_special_ws_id.is_none(),
+        "workspace switches must dismiss the overlay regardless of dismiss_on_click"
+    );
+}
+
+#[test]
 fn multi_mouse_button_chord_triggers_move_grab_order_independently_and_releases_cleanly() {
     use crate::pointer_grabs::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
     use smithay::backend::input::ButtonState;

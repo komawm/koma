@@ -152,15 +152,16 @@ pub fn start_compositor_move_grab_with_chord(
         return false;
     };
 
-    if state.active_special_ws_id.is_some() && state.active_special_ws_id.as_ref() != Some(&ws_id) {
-        state.active_special_ws_id = None;
+    if state.special_overlay_dismissed_by_pointer(&ws_id) {
+        state.dismiss_special_overlay();
     }
     let now_ms = state.elapsed_ms();
     if let Some(ws) = state.workspaces.get_mut(&ws_id) {
         ws.activate_window(win_id, now_ms);
     }
     state.focus_active_deck_window();
-    // Dragging a background window dismisses the Scratchpad overlay, which bars must see.
+    // Dragging a background window dismisses the Scratchpad overlay (unless the workspace opts
+    // out with `dismiss_on_click = false`), which bars must see.
     crate::ext_workspace::sync_ext_workspaces(state);
 
     let start_data = PointerGrabStartData {
@@ -239,15 +240,16 @@ pub fn start_compositor_resize_grab_with_chord(
         return false;
     };
 
-    if state.active_special_ws_id.is_some() && state.active_special_ws_id.as_ref() != Some(&ws_id) {
-        state.active_special_ws_id = None;
+    if state.special_overlay_dismissed_by_pointer(&ws_id) {
+        state.dismiss_special_overlay();
     }
     let now_ms = state.elapsed_ms();
     if let Some(ws) = state.workspaces.get_mut(&ws_id) {
         ws.activate_window(win_id, now_ms);
     }
     state.focus_active_deck_window();
-    // Dragging a background window dismisses the Scratchpad overlay, which bars must see.
+    // Dragging a background window dismisses the Scratchpad overlay (unless the workspace opts
+    // out with `dismiss_on_click = false`), which bars must see.
     crate::ext_workspace::sync_ext_workspaces(state);
 
     let start_data = PointerGrabStartData {

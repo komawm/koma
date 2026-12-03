@@ -434,6 +434,10 @@ pub struct WorkspaceSpec {
     /// default so a bar shows only the workspaces in use; set this for a workspace that must stay
     /// clickable while it holds no window (for example a reserved slot in a fixed bar layout).
     pub persistent: bool,
+    /// `special:` overlays dismiss on a pointer click outside them by default (`Hyprland`
+    /// semantics). Set `false` to keep the overlay drawn while the click still focuses the window
+    /// beneath it; keyboard focus and workspace switches still dismiss it.
+    pub dismiss_on_click: bool,
 }
 
 impl Default for WorkspaceSpec {
@@ -455,6 +459,7 @@ impl Default for WorkspaceSpec {
             frame_clock: FrameClockConfig::default(),
             isolate_vseat: false,
             persistent: false,
+            dismiss_on_click: true,
         }
     }
 }

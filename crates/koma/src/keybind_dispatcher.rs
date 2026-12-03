@@ -2677,10 +2677,10 @@ pub fn execute_action_descriptor(
         ActionDescriptor::ScratchpadToggle(opt_name) => {
             let sp_id = state.ensure_special_workspace(opt_name.as_deref());
             if state.active_special_ws_id.as_ref() == Some(&sp_id) {
-                state.active_special_ws_id = None;
+                state.dismiss_special_overlay();
             } else {
                 state.sync_special_workspace_viewport(&sp_id);
-                state.active_special_ws_id = Some(sp_id.clone());
+                state.show_special_overlay(sp_id.clone());
                 state.sync_workspace_geometries(&sp_id);
             }
             state.focus_active_deck_window();
@@ -2701,7 +2701,7 @@ pub fn execute_action_descriptor(
                 let _ = state
                     .move_active_window_between_workspaces_with_follow(&src_ws_id, &sp_id, false);
                 if !silent {
-                    state.active_special_ws_id = Some(sp_id);
+                    state.show_special_overlay(sp_id);
                 }
             }
             state.focus_active_deck_window();
