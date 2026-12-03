@@ -266,6 +266,8 @@ struct ClientHarness {
     xdg_surface_configures: usize,
     /// `xdg_toplevel.configure(w, h)` sizes recorded per toplevel protocol id.
     toplevel_configures: BTreeMap<u32, Vec<(i32, i32)>>,
+    /// `xdg_toplevel.configure_bounds(w, h)` bounds recorded per toplevel protocol id.
+    toplevel_bounds: BTreeMap<u32, Vec<(i32, i32)>>,
     /// `xdg_toplevel.configure` state arrays (decoded `u32` enum values) per toplevel protocol id.
     toplevel_states: BTreeMap<u32, Vec<Vec<u32>>>,
     toplevel_close_count: usize,
@@ -919,6 +921,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientHarness {
     ) {
         if matches!(event, xdg_toplevel::Event::Close) {
             state.toplevel_close_count += 1;
+        }
+        if let xdg_toplevel::Event::ConfigureBounds { width, height } = event {
+            let proto_id = toplevel.id().protocol_id();
+            state
+                .toplevel_bounds
+                .entry(proto_id)
+                .or_default()
+                .push((width, height));
         }
         if let xdg_toplevel::Event::Configure {
             width,
@@ -9481,4 +9491,318 @@ mod pointer_to_touch_emulation_tests {
             false,
         );
     }
+}
+
+#[test]
+fn issue_142_sole_csd_window_fullscreen_maximize_and_f11_settle_without_configure_loops() {
+    use crate::keybind_dispatcher::execute_action_descriptor;
+    use koma_lua::ActionDescriptor;
+
+    let mut env = ClientEnv::new();
+    let qh = env.queue.handle();
+    let deco_mgr = env
+        .client
+        .bind::<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>(
+            &env.registry,
+            &qh,
+            "zxdg_decoration_manager_v1",
+        );
+
+    let (surf, xs, tl) = env.spawn_window("Firefox", "org.mozilla.firefox");
+    let deco = deco_mgr.get_toplevel_decoration(&tl, &qh, ());
+    env.pump();
+    deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+    tl.set_min_size(450, 300);
+    surf.commit();
+    env.pump();
+
+    let tl_id = tl.id().protocol_id();
+    let win_id = env.state.mapped_windows[0].win_id;
+    let ws_id = env.state.active_ws_id.clone();
+    let border = env.state.lua_sandbox.config_snapshot().appearance.border;
+    let border_inset = if border.enabled {
+        (border.width.max(0.0) * 2.0).round() as i32
+    } else {
+        0
+    };
+    let viewport = env.state.workspaces[&ws_id].viewport;
+    let wa = viewport.work_area_rect();
+    let expected_wa_bounds = (wa.w as i32 - border_inset, wa.h as i32 - border_inset);
+    let expected_fs_bounds = (viewport.width as i32, viewport.height as i32);
+    let tiled_rect = env.state.mapped_windows[0].rect;
+    let expected_tiled_size = (
+        tiled_rect.w as i32 - border_inset,
+        tiled_rect.h as i32 - border_inset,
+    );
+
+    // 1. Compositor-driven Mod+F (`WindowFullscreenToggle`) on sole workspace window.
+    let cfg_before_fs = env.client.toplevel_configures[&tl_id].len();
+    execute_action_descriptor(
+        &mut env.state,
+        ActionDescriptor::WindowFullscreenToggle,
+        false,
+    );
+    env.pump();
+    assert!(env.state.is_window_fullscreen(win_id));
+    assert_eq!(
+        env.client.toplevel_configures[&tl_id].len(),
+        cfg_before_fs + 1,
+        "entering fullscreen must emit exactly one configure"
+    );
+    assert_eq!(
+        *env.client.toplevel_configures[&tl_id].last().unwrap(),
+        expected_fs_bounds
+    );
+    assert_eq!(
+        *env.client.toplevel_bounds[&tl_id].last().unwrap(),
+        expected_fs_bounds
+    );
+    let fs_states = env.client.toplevel_states[&tl_id].last().unwrap();
+    assert!(fs_states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+    assert!(!fs_states.contains(&(xdg_toplevel::State::TiledLeft as u32)));
+
+    // Client commits fullscreen geometry (CSD margins dropped to 0) and echoes redundant
+    // `set_mode(ClientSide)`, `set_fullscreen(None)`, and `set_min_size`: zero configure storm.
+    xs.set_window_geometry(0, 0, viewport.width as i32, viewport.height as i32);
+    surf.commit();
+    env.pump();
+    let cfg_after_fs_commit = env.client.toplevel_configures[&tl_id].len();
+    for _ in 0..3 {
+        deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+        tl.set_fullscreen(None);
+        tl.set_min_size(450, 300);
+        surf.commit();
+        env.pump();
+    }
+    assert_eq!(
+        env.client.toplevel_configures[&tl_id].len(),
+        cfg_after_fs_commit,
+        "redundant CSD set_mode / set_fullscreen / commits after fullscreen must not loop configures"
+    );
+
+    // Animation and rendered scene geometry settle at full output with no border/shadow.
+    let settled_fs_t = env.state.elapsed_ms() + 1_500;
+    let sampled_fs = env.state.window_animations.borrow_mut().sample_visual(
+        win_id,
+        viewport.full_rect(),
+        settled_fs_t,
+    );
+    assert_eq!(sampled_fs.rect, viewport.full_rect());
+    assert!(!sampled_fs.is_animating);
+    let scene_fs = env.state.collect_workspace_scene_items(&ws_id, true);
+    assert_eq!(scene_fs.len(), 1);
+    assert_eq!(scene_fs[0].rect, viewport.full_rect());
+    assert!(!scene_fs[0].border.enabled);
+    assert_eq!(scene_fs[0].corner_radius, 0.0);
+
+    // Leave fullscreen via Mod+F: restores tiled size, work-area bounds, and settles cleanly.
+    execute_action_descriptor(
+        &mut env.state,
+        ActionDescriptor::WindowFullscreenToggle,
+        false,
+    );
+    env.pump();
+    assert!(!env.state.is_window_fullscreen(win_id));
+    assert_eq!(
+        *env.client.toplevel_configures[&tl_id].last().unwrap(),
+        expected_tiled_size
+    );
+    assert_eq!(
+        *env.client.toplevel_bounds[&tl_id].last().unwrap(),
+        expected_wa_bounds
+    );
+    let restored_states = env.client.toplevel_states[&tl_id].last().unwrap();
+    assert!(!restored_states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
+    assert!(restored_states.contains(&(xdg_toplevel::State::TiledLeft as u32)));
+    xs.set_window_geometry(0, 0, expected_tiled_size.0, expected_tiled_size.1);
+    surf.commit();
+    env.pump();
+    let sampled_restored = env.state.window_animations.borrow_mut().sample_visual(
+        win_id,
+        tiled_rect,
+        settled_fs_t + 1_500,
+    );
+    assert_eq!(sampled_restored.rect, tiled_rect);
+    assert!(!sampled_restored.is_animating);
+
+    // 2. Compositor-driven custom Mod+F (`WindowMaximizeToggle`) on sole workspace window.
+    let cfg_before_max = env.client.toplevel_configures[&tl_id].len();
+    execute_action_descriptor(
+        &mut env.state,
+        ActionDescriptor::WindowMaximizeToggle,
+        false,
+    );
+    env.pump();
+    assert!(env.state.is_window_maximized(win_id));
+    assert_eq!(
+        env.client.toplevel_configures[&tl_id].len(),
+        cfg_before_max + 1,
+        "entering maximize on a sole window must emit exactly one configure"
+    );
+    assert_eq!(
+        *env.client.toplevel_configures[&tl_id].last().unwrap(),
+        expected_tiled_size
+    );
+    assert_eq!(
+        *env.client.toplevel_bounds[&tl_id].last().unwrap(),
+        expected_wa_bounds
+    );
+    let max_states = env.client.toplevel_states[&tl_id].last().unwrap();
+    assert!(max_states.contains(&(xdg_toplevel::State::Maximized as u32)));
+    assert!(!max_states.contains(&(xdg_toplevel::State::TiledLeft as u32)));
+    surf.commit();
+    env.pump();
+
+    let cfg_after_max_commit = env.client.toplevel_configures[&tl_id].len();
+    for _ in 0..3 {
+        deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+        tl.set_maximized();
+        surf.commit();
+        env.pump();
+    }
+    assert_eq!(
+        env.client.toplevel_configures[&tl_id].len(),
+        cfg_after_max_commit,
+        "redundant CSD set_mode / set_maximized after maximize must not loop configures"
+    );
+
+    execute_action_descriptor(
+        &mut env.state,
+        ActionDescriptor::WindowMaximizeToggle,
+        false,
+    );
+    env.pump();
+    assert!(!env.state.is_window_maximized(win_id));
+    surf.commit();
+    env.pump();
+
+    // 3. Client-initiated F11 (`fullscreen_request` / `unfullscreen_request`).
+    let cfg_before_f11 = env.client.toplevel_configures[&tl_id].len();
+    tl.set_fullscreen(None);
+    env.pump();
+    assert!(env.state.is_window_fullscreen(win_id));
+    assert_eq!(
+        env.client.toplevel_configures[&tl_id].len(),
+        cfg_before_f11 + 1
+    );
+    assert_eq!(
+        *env.client.toplevel_configures[&tl_id].last().unwrap(),
+        expected_fs_bounds
+    );
+    surf.commit();
+    env.pump();
+
+    tl.unset_fullscreen();
+    env.pump();
+    assert!(!env.state.is_window_fullscreen(win_id));
+    assert_eq!(
+        *env.client.toplevel_configures[&tl_id].last().unwrap(),
+        expected_tiled_size
+    );
+    surf.commit();
+    env.pump();
+}
+
+#[test]
+fn issue_142_multi_window_and_unacked_geometry_configures_debounce_until_commit() {
+    use crate::keybind_dispatcher::execute_action_descriptor;
+    use koma_lua::ActionDescriptor;
+
+    let mut env = ClientEnv::new();
+    let (surf_ff, _xs_ff, tl_ff) = env.spawn_window("Firefox", "org.mozilla.firefox");
+    let (surf_term, _xs_term, tl_term) = env.spawn_window("Terminal", "org.koma.term");
+    env.pump();
+    surf_ff.commit();
+    surf_term.commit();
+    env.pump();
+
+    let ff_id = tl_ff.id().protocol_id();
+    let term_id = tl_term.id().protocol_id();
+    let win_ff = env.state.mapped_windows[0].win_id;
+    let ws_id = env.state.active_ws_id.clone();
+    assert!(
+        env.state
+            .workspaces
+            .get_mut(&ws_id)
+            .unwrap()
+            .activate_window(win_ff, 1)
+    );
+    env.state.focus_active_deck_window();
+    env.pump();
+    surf_ff.commit();
+    surf_term.commit();
+    env.pump();
+
+    // Rapid repeated geometry-only updates (`WindowResizeDelta`) while the first configure is
+    // still un-acked/uncommitted must coalesce in `server_pending` instead of spamming configures.
+    let ff_before = env.client.toplevel_configures[&ff_id].len();
+    let term_before = env.client.toplevel_configures[&term_id].len();
+    for _ in 0..5 {
+        execute_action_descriptor(
+            &mut env.state,
+            ActionDescriptor::WindowResizeDelta {
+                width: 30,
+                height: 0,
+            },
+            false,
+        );
+    }
+    env.pump();
+    assert_eq!(
+        env.client.toplevel_configures[&ff_id].len(),
+        ff_before + 1,
+        "burst of 5 geometry updates before client commit must coalesce to 1 in-flight configure"
+    );
+    assert_eq!(
+        env.client.toplevel_configures[&term_id].len(),
+        term_before + 1
+    );
+
+    // Once clients commit the acked configure, the single coalesced final size flushes cleanly.
+    surf_ff.commit();
+    surf_term.commit();
+    env.pump();
+    assert_eq!(env.client.toplevel_configures[&ff_id].len(), ff_before + 2);
+    assert_eq!(
+        env.client.toplevel_configures[&term_id].len(),
+        term_before + 2
+    );
+
+    // Committing again after the final configure settles must emit zero further configures.
+    surf_ff.commit();
+    surf_term.commit();
+    env.pump();
+    let ff_settled = env.client.toplevel_configures[&ff_id].len();
+    let term_settled = env.client.toplevel_configures[&term_id].len();
+    surf_ff.commit();
+    surf_term.commit();
+    env.pump();
+    assert_eq!(env.client.toplevel_configures[&ff_id].len(), ff_settled);
+    assert_eq!(env.client.toplevel_configures[&term_id].len(), term_settled);
+
+    // Entering and leaving fullscreen on a multi-window workspace settles cleanly for both clients.
+    execute_action_descriptor(
+        &mut env.state,
+        ActionDescriptor::WindowFullscreenToggle,
+        false,
+    );
+    env.pump();
+    assert!(env.state.is_window_fullscreen(win_ff));
+    assert_eq!(
+        *env.client.toplevel_configures[&ff_id].last().unwrap(),
+        (1920, 1080)
+    );
+    surf_ff.commit();
+    env.pump();
+
+    execute_action_descriptor(
+        &mut env.state,
+        ActionDescriptor::WindowFullscreenToggle,
+        false,
+    );
+    env.pump();
+    assert!(!env.state.is_window_fullscreen(win_ff));
+    surf_ff.commit();
+    surf_term.commit();
+    env.pump();
 }

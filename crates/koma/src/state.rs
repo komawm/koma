@@ -2771,8 +2771,14 @@ impl KomaState {
             )
         };
 
+        let target_bounds = toplevel_bounds_for_window(
+            viewport,
+            matches!(configure_mode, InitialConfigureMode::Fullscreen),
+            border_inset,
+        );
         toplevel.with_pending_state(|state| {
             state.size = initial_size;
+            state.bounds = Some(target_bounds);
             state.states.set(xdg_toplevel::State::Activated);
             match configure_mode {
                 InitialConfigureMode::Fullscreen => {
@@ -2839,10 +2845,10 @@ impl KomaState {
             0
         };
 
+        let viewport = ws.viewport;
         for (win_id, target_rect, is_float) in visible {
             if let Some(mapped) = self.mapped_windows.iter_mut().find(|m| m.win_id == win_id) {
                 let rect_changed = mapped.rect != target_rect;
-                let size_changed = mapped.rect.w != target_rect.w || mapped.rect.h != target_rect.h;
                 let float_changed = mapped.is_floating != is_float;
                 mapped.rect = target_rect;
                 mapped.is_floating = is_float;
@@ -2859,30 +2865,37 @@ impl KomaState {
                 let is_fs = ws.is_fullscreen(win_id);
                 let is_max = ws.is_maximized(win_id);
                 let is_resizing = is_resizing_ws && !is_fs && !is_max;
+                let is_tiled = !is_float && !is_fs && !is_max;
                 let dec_mode = mapped.decoration_mode;
-                let state_needs_configure = mapped.window.toplevel().is_some_and(|t| {
-                    t.with_pending_state(|st| {
-                        st.states.contains(xdg_toplevel::State::Fullscreen) != is_fs
-                            || st.states.contains(xdg_toplevel::State::Maximized) != is_max
-                            || st.states.contains(xdg_toplevel::State::Resizing) != is_resizing
-                            || st.decoration_mode != Some(dec_mode)
-                    })
-                });
-                if size_changed || float_changed || state_needs_configure {
-                    // A fullscreen window is drawn without a border (`frame_composer`), so it must
-                    // be configured to the full output rect; subtracting the border inset leaves a
-                    // `2 * border.width` wallpaper strip on the right and bottom edges.
-                    let inset = if is_fs { 0 } else { border_inset };
-                    let inner_w = target_rect.w.saturating_sub(inset).max(48) as i32;
-                    let inner_h = target_rect.h.saturating_sub(inset).max(48) as i32;
-                    if let Some(toplevel) = mapped.window.toplevel() {
-                        toplevel.with_pending_state(|st| {
-                            st.size = Some(Size::from((inner_w, inner_h)));
+                // A fullscreen window is drawn without a border (`frame_composer`), so it must
+                // be configured to the full output rect; subtracting the border inset leaves a
+                // `2 * border.width` wallpaper strip on the right and bottom edges.
+                let inset = if is_fs { 0 } else { border_inset };
+                let target_size = Size::from((
+                    target_rect.w.saturating_sub(inset).max(48) as i32,
+                    target_rect.h.saturating_sub(inset).max(48) as i32,
+                ));
+                let target_bounds = toplevel_bounds_for_window(viewport, is_fs, border_inset);
+                if let Some(toplevel) = mapped.window.toplevel() {
+                    let presentation_or_mode_changed = toplevel.with_pending_state(|st| {
+                        let presentation_changed =
+                            st.states.contains(xdg_toplevel::State::Fullscreen) != is_fs
+                                || st.states.contains(xdg_toplevel::State::Maximized) != is_max
+                                || st.states.contains(xdg_toplevel::State::Resizing) != is_resizing
+                                || st.decoration_mode != Some(dec_mode);
+                        let tiled_changed = TILED_TOPLEVEL_STATES
+                            .iter()
+                            .any(|&ts| st.states.contains(ts) != is_tiled);
+                        let geom_changed =
+                            st.size != Some(target_size) || st.bounds != Some(target_bounds);
+                        if presentation_changed || tiled_changed || geom_changed || float_changed {
+                            st.size = Some(target_size);
+                            st.bounds = Some(target_bounds);
                             for tiled_state in TILED_TOPLEVEL_STATES {
-                                if is_float || is_fs || is_max {
-                                    st.states.unset(tiled_state);
-                                } else {
+                                if is_tiled {
                                     st.states.set(tiled_state);
+                                } else {
+                                    st.states.unset(tiled_state);
                                 }
                             }
                             if is_max {
@@ -2901,13 +2914,16 @@ impl KomaState {
                                 st.states.unset(xdg_toplevel::State::Resizing);
                             }
                             st.decoration_mode = Some(dec_mode);
-                        });
-                        // During interactive pointer resize, throttle size-only configures until
-                        // the client commits the previous size so high-rate motion never builds an
-                        // IPC configure backlog (`niri` `ConfigureIntent::Throttled`).
-                        let should_send = !is_resizing
-                            || float_changed
-                            || state_needs_configure
+                        }
+                        presentation_changed
+                    });
+                    if toplevel.has_pending_changes() {
+                        // Discrete presentation/mode/floating transitions dispatch immediately,
+                        // while geometry/bounds-only updates coalesce in `server_pending` until
+                        // `toplevel_ready_for_interactive_resize_configure` proves the client has
+                        // acked and committed the preceding configure.
+                        let should_send = float_changed
+                            || presentation_or_mode_changed
                             || toplevel_ready_for_interactive_resize_configure(toplevel);
                         if should_send {
                             toplevel.send_pending_configure();
@@ -6268,6 +6284,17 @@ impl KomaState {
         false
     }
 
+    /// Derives whether `win_id` is currently fullscreen from the owning workspace's
+    /// `WindowPresentation`, the single source of truth for maximize/fullscreen.
+    #[must_use]
+    pub fn is_window_fullscreen(&self, win_id: WindowId) -> bool {
+        self.mapped_windows
+            .iter()
+            .find(|m| m.win_id == win_id)
+            .and_then(|m| self.workspaces.get(&m.ws_id))
+            .is_some_and(|ws| ws.is_fullscreen(win_id))
+    }
+
     /// Derives whether `win_id` is currently maximized from the owning workspace's
     /// `WindowPresentation`, the single source of truth for maximize/fullscreen.
     #[must_use]
@@ -6285,9 +6312,12 @@ impl KomaState {
         };
         let ws_id = mapped.ws_id.clone();
         if self.is_window_maximized(win_id) == maximized {
-            // `xdg_toplevel` clients still expect an answer to a redundant request.
             if let Some(toplevel) = mapped.window.toplevel() {
-                toplevel.send_pending_configure();
+                reply_to_redundant_presentation_request(
+                    toplevel,
+                    xdg_toplevel::State::Maximized,
+                    maximized,
+                );
             }
             return;
         }
@@ -6305,6 +6335,12 @@ impl KomaState {
     pub fn toggle_window_maximized(&mut self, win_id: WindowId) {
         let maximized = !self.is_window_maximized(win_id);
         self.set_window_maximized(win_id, maximized);
+    }
+
+    /// Toggles fullscreen for `win_id` (`Mod + F`), clearing a maximized state on this workspace.
+    pub fn toggle_window_fullscreen(&mut self, win_id: WindowId) {
+        let fullscreen = !self.is_window_fullscreen(win_id);
+        self.set_window_fullscreen(win_id, fullscreen, None);
     }
 
     pub fn set_window_minimized(&mut self, win_id: WindowId, minimized: bool) {
@@ -6341,14 +6377,20 @@ impl KomaState {
         fullscreen: bool,
         _target_output: Option<Output>,
     ) {
-        let Some(ws_id) = self
-            .mapped_windows
-            .iter()
-            .find(|m| m.win_id == win_id)
-            .map(|m| m.ws_id.clone())
-        else {
+        let Some(mapped) = self.mapped_windows.iter().find(|m| m.win_id == win_id) else {
             return;
         };
+        let ws_id = mapped.ws_id.clone();
+        if self.is_window_fullscreen(win_id) == fullscreen {
+            if let Some(toplevel) = mapped.window.toplevel() {
+                reply_to_redundant_presentation_request(
+                    toplevel,
+                    xdg_toplevel::State::Fullscreen,
+                    fullscreen,
+                );
+            }
+            return;
+        }
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
             ws.set_fullscreen(win_id, fullscreen);
         }
@@ -6359,27 +6401,98 @@ impl KomaState {
     }
 }
 
+/// Computes `xdg_toplevel.configure_bounds` for a toplevel on `viewport`: full output size when
+/// fullscreen, or the non-exclusive work area minus border inset otherwise.
+#[must_use]
+pub fn toplevel_bounds_for_window(
+    viewport: LogicalViewport,
+    is_fullscreen: bool,
+    border_inset: u32,
+) -> Size<i32, Logical> {
+    if is_fullscreen {
+        Size::from((
+            viewport.width.max(48) as i32,
+            viewport.height.max(48) as i32,
+        ))
+    } else {
+        let wa = viewport.work_area_rect();
+        Size::from((
+            wa.w.saturating_sub(border_inset).max(48) as i32,
+            wa.h.saturating_sub(border_inset).max(48) as i32,
+        ))
+    }
+}
+
+/// Returns `true` when `toplevel` has no un-acked configures currently in flight.
+#[must_use]
+pub fn toplevel_has_no_unacked_configures(
+    toplevel: &smithay::wayland::shell::xdg::ToplevelSurface,
+) -> bool {
+    with_states(toplevel.wl_surface(), |states| {
+        let Some(attrs) = states.data_map.get::<XdgToplevelSurfaceData>() else {
+            return true;
+        };
+        attrs.lock().unwrap().pending_configures().is_empty()
+    })
+}
+
+/// Replies to a redundant client `set_fullscreen`/`set_maximized` request without creating a
+/// configure feedback loop: if a configure is already in flight or the client has already
+/// committed the requested presentation flag, no duplicate configure is emitted.
+fn reply_to_redundant_presentation_request(
+    toplevel: &smithay::wayland::shell::xdg::ToplevelSurface,
+    flag: xdg_toplevel::State,
+    expected: bool,
+) {
+    if !toplevel_has_no_unacked_configures(toplevel) {
+        return;
+    }
+    if toplevel.has_pending_changes() {
+        toplevel.send_pending_configure();
+        return;
+    }
+    let already_committed = toplevel.with_committed_state(|st| {
+        st.is_some_and(|committed| committed.states.contains(flag) == expected)
+    });
+    if !already_committed {
+        toplevel.send_configure();
+    }
+}
+
 /// Returns `true` when `toplevel` has acked and committed the latest configure sent by the
-/// compositor, so sending the next interactive resize configure will not build an IPC backlog.
+/// compositor (including `size`, `bounds`, and presentation flags), so sending the next
+/// interactive resize configure will not build an IPC backlog.
 #[must_use]
 pub fn toplevel_ready_for_interactive_resize_configure(
     toplevel: &smithay::wayland::shell::xdg::ToplevelSurface,
 ) -> bool {
-    let (has_unacked_configures, server_size) = with_states(toplevel.wl_surface(), |states| {
+    let (has_unacked_configures, server_state) = with_states(toplevel.wl_surface(), |states| {
         let Some(attrs) = states.data_map.get::<XdgToplevelSurfaceData>() else {
             return (false, None);
         };
         let guard = attrs.lock().unwrap();
         (
             !guard.pending_configures().is_empty(),
-            guard.current_server_state().size,
+            Some(guard.current_server_state()),
         )
     });
     if has_unacked_configures {
         return false;
     }
-    let committed_size = toplevel.with_committed_state(|st| st.and_then(|s| s.size));
-    committed_size == server_size || committed_size.is_none()
+    let Some(server) = server_state else {
+        return true;
+    };
+    toplevel.with_committed_state(|st| {
+        let Some(committed) = st else {
+            return true;
+        };
+        (committed.size == server.size || committed.size.is_none())
+            && committed.bounds == server.bounds
+            && committed.states.contains(xdg_toplevel::State::Fullscreen)
+                == server.states.contains(xdg_toplevel::State::Fullscreen)
+            && committed.states.contains(xdg_toplevel::State::Maximized)
+                == server.states.contains(xdg_toplevel::State::Maximized)
+    })
 }
 
 pub fn read_toplevel_metadata(wl_surface: &WlSurface) -> (String, String) {
