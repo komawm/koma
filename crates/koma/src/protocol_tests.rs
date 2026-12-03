@@ -266,8 +266,12 @@ struct ClientHarness {
     xdg_surface_configures: usize,
     /// `xdg_toplevel.configure(w, h)` sizes recorded per toplevel protocol id.
     toplevel_configures: BTreeMap<u32, Vec<(i32, i32)>>,
+    /// `xdg_toplevel.configure_bounds(w, h)` bounds recorded per toplevel protocol id.
+    toplevel_bounds: BTreeMap<u32, Vec<(i32, i32)>>,
     /// `xdg_toplevel.configure` state arrays (decoded `u32` enum values) per toplevel protocol id.
     toplevel_states: BTreeMap<u32, Vec<Vec<u32>>>,
+    /// `wl_surface.enter(output)` events recorded per surface protocol id.
+    surface_entered_outputs: BTreeMap<u32, Vec<u32>>,
     toplevel_close_count: usize,
     decoration_modes: Vec<WEnum<zxdg_toplevel_decoration_v1::Mode>>,
     activation_tokens: Vec<String>,
@@ -920,6 +924,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientHarness {
         if matches!(event, xdg_toplevel::Event::Close) {
             state.toplevel_close_count += 1;
         }
+        if let xdg_toplevel::Event::ConfigureBounds { width, height } = event {
+            let proto_id = toplevel.id().protocol_id();
+            state
+                .toplevel_bounds
+                .entry(proto_id)
+                .or_default()
+                .push((width, height));
+        }
         if let xdg_toplevel::Event::Configure {
             width,
             height,
@@ -1240,7 +1252,24 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for ClientHarne
 }
 
 delegate_noop!(ClientHarness: ignore wl_compositor::WlCompositor);
-delegate_noop!(ClientHarness: ignore wl_surface::WlSurface);
+impl Dispatch<wl_surface::WlSurface, ()> for ClientHarness {
+    fn event(
+        state: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::Enter { output } = event {
+            state
+                .surface_entered_outputs
+                .entry(surface.id().protocol_id())
+                .or_default()
+                .push(output.id().protocol_id());
+        }
+    }
+}
 delegate_noop!(ClientHarness: ignore wl_region::WlRegion);
 delegate_noop!(ClientHarness: ignore wl_shm::WlShm);
 delegate_noop!(ClientHarness: ignore wl_shm_pool::WlShmPool);
@@ -9591,4 +9620,332 @@ mod pointer_to_touch_emulation_tests {
             false,
         );
     }
+}
+
+#[test]
+fn issue_143_initial_configure_delivers_predicted_tile_bounds_and_output_scale_before_map() {
+    let mut env = ClientEnv::new();
+    let qh = env.queue.handle();
+    let frac_mgr = env
+        .client
+        .bind::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>(
+            &env.registry,
+            &qh,
+            "wp_fractional_scale_manager_v1",
+        );
+
+    // Configure primary output at 1.5x fractional scale (`1920x1080` physical -> `1280x720` logical).
+    let out = env._output.clone();
+    out.change_current_state(
+        None,
+        None,
+        Some(smithay::output::Scale::Fractional(1.5)),
+        None,
+    );
+    env.state.handle_output_resized(&out, 1280, 720, 1.5);
+    env.pump();
+
+    let border = env.state.lua_sandbox.config_snapshot().appearance.border;
+    let border_inset = if border.enabled {
+        (border.width.max(0.0) * 2.0).round() as i32
+    } else {
+        0
+    };
+    let ws_id = env.state.active_ws_id.clone();
+
+    // 1. First tiled window (Terminal): initial configure must match exact predicted sole-tile size
+    //    AND deliver `wl_surface.enter` + `wp_fractional_scale_v1.preferred_scale(180)` BEFORE first
+    //    buffer commit.
+    let expected_sole = env.state.workspaces[&ws_id].predict_initial_tiled_rect(None, None);
+    let _wl_out = env
+        .client
+        .bind::<wl_output::WlOutput>(&env.registry, &qh, "wl_output");
+    let comp = env
+        .client
+        .bind::<wl_compositor::WlCompositor>(&env.registry, &qh, "wl_compositor");
+    env.client.compositor = Some(comp.clone());
+    let wm = env
+        .client
+        .bind::<xdg_wm_base::XdgWmBase>(&env.registry, &qh, "xdg_wm_base");
+    env.client.xdg_wm_base = Some(wm.clone());
+    env.pump();
+    let s1 = comp.create_surface(&qh, ());
+    let _f1 = frac_mgr.get_fractional_scale(&s1, &qh, ());
+    let xs1 = wm.get_xdg_surface(&s1, &qh, ());
+    let tl1 = xs1.get_toplevel(&qh, ());
+    tl1.set_title("Term".to_owned());
+    tl1.set_app_id("org.koma.term".to_owned());
+    s1.commit();
+    env.pump();
+
+    let tl1_id = tl1.id().protocol_id();
+    assert_eq!(
+        env.client.toplevel_configures[&tl1_id][0],
+        (
+            expected_sole.w as i32 - border_inset,
+            expected_sole.h as i32 - border_inset
+        ),
+        "first tiled window initial configure must match predicted sole tile interior"
+    );
+    assert_eq!(
+        env.client.toplevel_bounds[&tl1_id][0],
+        (1280 - border_inset, 720 - border_inset),
+        "initial configure must advertise real work-area bounds"
+    );
+    assert!(
+        env.client
+            .surface_entered_outputs
+            .get(&s1.id().protocol_id())
+            .is_some_and(|outs| !outs.is_empty()),
+        "wl_surface.enter must be delivered before the client allocates its first buffer"
+    );
+    assert_eq!(
+        env.client.fractional_scales.last().copied(),
+        Some(180),
+        "1.5x fractional scale (180/120) must be delivered before first buffer commit"
+    );
+    attach_shm_buffer_and_commit(&mut env, &s1, 64, 64);
+
+    // 2. Second tiled window (mock Linux QQ) on the occupied workspace: initial configure must
+    //    match the predicted split half-tile width rather than full work-area `wa.w - 24`.
+    let ws_origin = env.state.workspace_output_origin(&ws_id);
+    let cursor = koma_model::LogicalPoint {
+        x: env.state.pointer_location.x - ws_origin.x,
+        y: env.state.pointer_location.y - ws_origin.y,
+    };
+    let expected_split =
+        env.state.workspaces[&ws_id].predict_initial_tiled_rect(Some(cursor), None);
+    let (s_qq, _xs_qq, tl_qq) = spawn_unmapped_toplevel(&mut env, "QQ", "QQ");
+    let qq_tl_id = tl_qq.id().protocol_id();
+    assert_eq!(
+        env.client.toplevel_configures[&qq_tl_id][0],
+        (
+            expected_split.w as i32 - border_inset,
+            expected_split.h as i32 - border_inset
+        ),
+        "second tiled window (QQ) must receive its predicted half-tile width on initial configure"
+    );
+    assert!(
+        env.client.toplevel_configures[&qq_tl_id][0].0 < 700,
+        "initial configure width must reflect the 1280px split tile, not full-width wa-24"
+    );
+    attach_shm_buffer_and_commit(&mut env, &s_qq, 64, 64);
+    let qq_mapped = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.app_id == "QQ")
+        .expect("QQ mapped");
+    assert_eq!(qq_mapped.rect, expected_split);
+
+    // 3. `outer_gap == 0` sole window must still receive exact `wa - border_inset` post-map
+    //    configure even when `mapped.rect == wa` matches `target_rect`.
+    let ws2 = env.state.ensure_workspace_by_name_or_id("2");
+    env.state
+        .workspaces
+        .get_mut(&ws2)
+        .unwrap()
+        .dwindle
+        .config
+        .outer_gap = 0;
+    env.state.focus_workspace(&ws2);
+    let (_s_zero, _xs_zero, tl_zero) = env.spawn_window("QQZeroGap", "QQ");
+    let zero_id = tl_zero.id().protocol_id();
+    assert_eq!(
+        *env.client.toplevel_configures[&zero_id].last().unwrap(),
+        (1280 - border_inset, 720 - border_inset)
+    );
+}
+
+#[test]
+fn issue_143_qq_floating_meets_min_size_on_map_post_map_hints_and_float_toggle_while_preserving_tiled_clipping()
+ {
+    use crate::keybind_dispatcher::execute_action_descriptor;
+    use koma_lua::ActionDescriptor;
+
+    let mut env = ClientEnv::new();
+    let lua_src = r#"
+        koma.rule.window({
+            name = "qq-float",
+            matches = { { app_id = "^QQ\\.float$" } },
+            initial = { open_mode = "float" },
+        })
+    "#;
+    crate::config_watcher::reload_from_lua_source(
+        &mut env.state,
+        std::path::Path::new("/tmp/init.lua"),
+        std::path::Path::new("/tmp"),
+        lua_src,
+        false,
+    )
+    .expect("apply floating rule");
+
+    let border = env.state.lua_sandbox.config_snapshot().appearance.border;
+    let border_inset = if border.enabled {
+        (border.width.max(0.0) * 2.0).round() as i32
+    } else {
+        0
+    };
+
+    // 1. Floating QQ advertising `min_size = (1100, 650)` AFTER initial map (Electron behavior):
+    //    Koma expands the floating frame so `inner_rect` meets `(1100, 650)` without clipping.
+    let (s_float, _xs_float, tl_float) = env.spawn_window("QQFloat", "QQ.float");
+    let float_tl_id = tl_float.id().protocol_id();
+    let float_win = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.app_id == "QQ.float")
+        .expect("QQ.float mapped")
+        .win_id;
+    assert!(
+        env.state
+            .mapped_windows
+            .iter()
+            .find(|m| m.win_id == float_win)
+            .unwrap()
+            .is_floating
+    );
+
+    tl_float.set_min_size(1100, 650);
+    s_float.commit();
+    env.pump();
+
+    let float_rect = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.win_id == float_win)
+        .unwrap()
+        .rect;
+    let float_cfg = *env.client.toplevel_configures[&float_tl_id].last().unwrap();
+    assert!(
+        float_rect.w as i32 - border_inset >= 1100 && float_rect.h as i32 - border_inset >= 650,
+        "floating QQ outer rect {float_rect:?} minus border_inset {border_inset} must fit 1100x650"
+    );
+    assert!(
+        float_cfg.0 >= 1100 && float_cfg.1 >= 650,
+        "floating QQ configured size {float_cfg:?} must meet min_size 1100x650"
+    );
+
+    // 2. Normal split tiled QQ (`size_limits_tiled = false` default) alongside a neighbor on ws 2:
+    //    preserves non-overlapping tiles and neighbor hit-test clipping; widening via resize OR
+    //    floating via `WindowFloatToggle` provides >= 1100px width.
+    let ws2 = env.state.ensure_workspace_by_name_or_id("2");
+    env.state.focus_workspace(&ws2);
+    let (s_qq, _xs_qq, tl_qq) = env.spawn_window("QQ", "QQ");
+    let qh = env.queue.handle();
+    let shm = env.client.shm.clone().unwrap();
+    tl_qq.set_min_size(1100, 650);
+    let fd = create_portable_shm_fd(1100 * 650 * 4, None);
+    let pool = shm.create_pool(fd.as_fd(), 1100 * 650 * 4, &qh, ());
+    let buf = pool.create_buffer(0, 1100, 650, 1100 * 4, wl_shm::Format::Argb8888, &qh, ());
+    s_qq.attach(Some(&buf), 0, 0);
+    s_qq.commit();
+    env.pump();
+
+    let (_s_other, _xs_other, _tl_other) = env.spawn_window("Editor", "org.koma.editor");
+    env.pump();
+
+    let qq_id = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.ws_id == ws2 && m.app_id == "QQ")
+        .unwrap()
+        .win_id;
+    let ed_id = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.ws_id == ws2 && m.app_id == "org.koma.editor")
+        .unwrap()
+        .win_id;
+    let qq_tile = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.win_id == qq_id)
+        .unwrap()
+        .rect;
+    let ed_tile = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.win_id == ed_id)
+        .unwrap()
+        .rect;
+    assert!(
+        qq_tile.x + qq_tile.w as i32 <= ed_tile.x,
+        "tiled QQ and neighbor must remain strictly non-overlapping"
+    );
+    let probe_ed = Point::from((f64::from(ed_tile.x) + 40.0, f64::from(ed_tile.y) + 40.0));
+    let (hit_win, _, _) = env
+        .state
+        .surface_under_in_workspace(&ws2, probe_ed)
+        .expect("neighbor hit");
+    assert_eq!(
+        hit_win, ed_id,
+        "oversized QQ buffer in left tile must remain clipped outside neighbor tile"
+    );
+
+    // Focus QQ and widen the tile until its interior fits 1100px.
+    assert!(
+        env.state
+            .workspaces
+            .get_mut(&ws2)
+            .unwrap()
+            .activate_window(qq_id, 10)
+    );
+    env.state.focus_active_deck_window();
+    for _ in 0..8 {
+        execute_action_descriptor(
+            &mut env.state,
+            ActionDescriptor::WindowResizeDelta {
+                width: 30,
+                height: 0,
+            },
+            false,
+        );
+    }
+    env.pump();
+    let widened_qq = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.win_id == qq_id)
+        .unwrap()
+        .rect;
+    let widened_cfg = *env.client.toplevel_configures[&tl_qq.id().protocol_id()]
+        .last()
+        .unwrap();
+    assert!(
+        widened_qq.w as i32 - border_inset >= 1100 && widened_cfg.0 >= 1100,
+        "widening QQ tile must configure >= 1100px: rect={widened_qq:?}, cfg={widened_cfg:?}"
+    );
+
+    // Toggling QQ to floating (`WindowFloatToggle`) must also size it >= 1100x650 interior.
+    execute_action_descriptor(&mut env.state, ActionDescriptor::WindowFloatToggle, false);
+    env.pump();
+    let toggled_qq = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.win_id == qq_id)
+        .unwrap();
+    assert!(toggled_qq.is_floating);
+    let toggled_cfg = *env.client.toplevel_configures[&tl_qq.id().protocol_id()]
+        .last()
+        .unwrap();
+    assert!(
+        toggled_qq.rect.w as i32 - border_inset >= 1100
+            && toggled_qq.rect.h as i32 - border_inset >= 650
+            && toggled_cfg.0 >= 1100
+            && toggled_cfg.1 >= 650,
+        "floating toggled QQ must meet min_size 1100x650: rect={:?}, cfg={toggled_cfg:?}",
+        toggled_qq.rect
+    );
+
+    buf.destroy();
+    pool.destroy();
 }

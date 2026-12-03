@@ -1682,6 +1682,26 @@ impl ScrollingStrip {
     // Column Lifecycle, 2D Drop-Zone Prediction & Interactive Resize
     // =========================================================================
 
+    /// Predicts the `LogicalRect` a newly inserted scrolling column will receive on `viewport`.
+    #[must_use]
+    pub fn predict_new_column_rect(
+        &self,
+        explicit_width: Option<PresetColumnWidth>,
+        viewport: LogicalViewport,
+    ) -> LogicalRect {
+        let wa = viewport.work_area_rect();
+        let og = self.config.outer_gap as i32;
+        let usable_w = self.usable_width(viewport);
+        let usable_h = self.usable_height(viewport);
+        let max_w = (usable_w.round() as u32).max(1);
+        let w = (explicit_width
+            .unwrap_or(self.config.default_column_width)
+            .resolve_px(usable_w)
+            .round() as u32)
+            .clamp(96_u32.min(max_w), max_w);
+        LogicalRect::new(wa.x + og, wa.y + og, w, usable_h)
+    }
+
     pub fn insert_column(
         &mut self,
         win_id: WindowId,

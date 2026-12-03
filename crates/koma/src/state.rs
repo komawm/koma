@@ -2724,14 +2724,21 @@ impl KomaState {
         };
 
         let wa = viewport.work_area_rect();
-        let scrolling_target_w = ws_cfg
-            .filter(|ws| ws.layout_mode == koma_model::LayoutMode::Scrolling)
-            .and(initial_rules.default_width)
-            .map(|dw| {
-                dw.resolve_px(f64::from(wa.w))
-                    .round()
-                    .clamp(48.0, f64::from(wa.w.max(48))) as u32
-            });
+        let ws_origin = self.workspace_output_origin(&target_ws_id);
+        let cursor_logical = LogicalPoint {
+            x: self.pointer_location.x - ws_origin.x,
+            y: self.pointer_location.y - ws_origin.y,
+        };
+        let predicted_tiled = self
+            .workspaces
+            .get(&target_ws_id)
+            .map(|ws| {
+                ws.predict_initial_tiled_rect(Some(cursor_logical), initial_rules.default_width)
+            })
+            .unwrap_or(wa);
+        let will_auto_float_from_max = initial_rules.open_mode.is_none()
+            && ((max_sz.0 > 0 && max_sz.0 < predicted_tiled.w)
+                || (max_sz.1 > 0 && max_sz.1 < predicted_tiled.h));
 
         let (initial_size, configure_mode) = if initial_rules.open_mode
             == Some(OpenMode::Fullscreen)
@@ -2760,17 +2767,11 @@ impl KomaState {
                 None
             };
             (sz, InitialConfigureMode::Floating)
-        } else if initial_rules.open_mode.is_none()
-            && scrolling_target_w.is_none()
-            && (max_sz.0 > 0 && max_sz.1 > 0)
-        {
+        } else if will_auto_float_from_max {
             (None, InitialConfigureMode::Tiled)
         } else {
-            let inner_w = scrolling_target_w.map_or_else(
-                || wa.w.saturating_sub(24).max(64),
-                |w| w.saturating_sub(border_inset).max(48),
-            );
-            let inner_h = wa.h.saturating_sub(24).max(64);
+            let inner_w = predicted_tiled.w.saturating_sub(border_inset).max(48);
+            let inner_h = predicted_tiled.h.saturating_sub(border_inset).max(48);
             let base = LogicalRect::new(0, 0, inner_w, inner_h);
             let target = if size_limits_tiled {
                 hints.clamp_rect(base)
@@ -2783,8 +2784,24 @@ impl KomaState {
             )
         };
 
+        // Deliver output membership and fractional scale BEFORE the initial configure so native
+        // Wayland (Electron/Ozone) and xwayland-satellite clients pick the right buffer scale on
+        // their very first frame instead of committing an oversized scale-1 buffer (`komawm/koma#143`).
+        let target_output = self.output_for_workspace(&target_ws_id);
+        let target_scale = target_output
+            .as_ref()
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or(viewport.scale);
+        self.sync_surface_tree_output_and_scale(&wl_surface, target_output.as_ref(), target_scale);
+
+        let target_bounds = toplevel_bounds_for_window(
+            viewport,
+            matches!(configure_mode, InitialConfigureMode::Fullscreen),
+            border_inset,
+        );
         toplevel.with_pending_state(|state| {
             state.size = initial_size;
+            state.bounds = Some(target_bounds);
             state.states.set(xdg_toplevel::State::Activated);
             match configure_mode {
                 InitialConfigureMode::Fullscreen => {
@@ -2851,6 +2868,7 @@ impl KomaState {
             0
         };
 
+        let viewport = ws.viewport;
         for (win_id, target_rect, is_float) in visible {
             if let Some(mapped) = self.mapped_windows.iter_mut().find(|m| m.win_id == win_id) {
                 let rect_changed = mapped.rect != target_rect;
@@ -2871,59 +2889,72 @@ impl KomaState {
                 let is_fs = ws.is_fullscreen(win_id);
                 let is_max = ws.is_maximized(win_id);
                 let is_resizing = is_resizing_ws && !is_fs && !is_max;
+                let is_tiled = !is_float && !is_fs && !is_max;
                 let dec_mode = mapped.decoration_mode;
-                let state_needs_configure = mapped.window.toplevel().is_some_and(|t| {
-                    t.with_pending_state(|st| {
-                        st.states.contains(xdg_toplevel::State::Fullscreen) != is_fs
-                            || st.states.contains(xdg_toplevel::State::Maximized) != is_max
-                            || st.states.contains(xdg_toplevel::State::Resizing) != is_resizing
-                            || st.decoration_mode != Some(dec_mode)
-                    })
-                });
-                if size_changed || float_changed || state_needs_configure {
-                    // A fullscreen window is drawn without a border (`frame_composer`), so it must
-                    // be configured to the full output rect; subtracting the border inset leaves a
-                    // `2 * border.width` wallpaper strip on the right and bottom edges.
-                    let inset = if is_fs { 0 } else { border_inset };
-                    let inner_w = target_rect.w.saturating_sub(inset).max(48) as i32;
-                    let inner_h = target_rect.h.saturating_sub(inset).max(48) as i32;
-                    if let Some(toplevel) = mapped.window.toplevel() {
-                        toplevel.with_pending_state(|st| {
-                            st.size = Some(Size::from((inner_w, inner_h)));
-                            for tiled_state in TILED_TOPLEVEL_STATES {
-                                if is_float || is_fs || is_max {
-                                    st.states.unset(tiled_state);
-                                } else {
-                                    st.states.set(tiled_state);
-                                }
-                            }
-                            if is_max {
-                                st.states.set(xdg_toplevel::State::Maximized);
+                // A fullscreen window is drawn without a border (`frame_composer`), so it must
+                // be configured to the full output rect; subtracting the border inset leaves a
+                // `2 * border.width` wallpaper strip on the right and bottom edges.
+                let inset = if is_fs { 0 } else { border_inset };
+                let target_size = Size::from((
+                    target_rect.w.saturating_sub(inset).max(48) as i32,
+                    target_rect.h.saturating_sub(inset).max(48) as i32,
+                ));
+                let target_bounds = toplevel_bounds_for_window(viewport, is_fs, border_inset);
+                let (state_needs_configure, geom_needs_configure) =
+                    mapped.window.toplevel().map_or((false, false), |t| {
+                        t.with_pending_state(|st| {
+                            let state_diff = st.states.contains(xdg_toplevel::State::Fullscreen)
+                                != is_fs
+                                || st.states.contains(xdg_toplevel::State::Maximized) != is_max
+                                || st.states.contains(xdg_toplevel::State::Resizing) != is_resizing
+                                || st.decoration_mode != Some(dec_mode)
+                                || TILED_TOPLEVEL_STATES
+                                    .iter()
+                                    .any(|&ts| st.states.contains(ts) != is_tiled);
+                            let geom_diff =
+                                st.size != Some(target_size) || st.bounds != Some(target_bounds);
+                            (state_diff, geom_diff)
+                        })
+                    });
+                if (size_changed || float_changed || state_needs_configure || geom_needs_configure)
+                    && let Some(toplevel) = mapped.window.toplevel()
+                {
+                    toplevel.with_pending_state(|st| {
+                        st.size = Some(target_size);
+                        st.bounds = Some(target_bounds);
+                        for tiled_state in TILED_TOPLEVEL_STATES {
+                            if is_tiled {
+                                st.states.set(tiled_state);
                             } else {
-                                st.states.unset(xdg_toplevel::State::Maximized);
+                                st.states.unset(tiled_state);
                             }
-                            if is_fs {
-                                st.states.set(xdg_toplevel::State::Fullscreen);
-                            } else {
-                                st.states.unset(xdg_toplevel::State::Fullscreen);
-                            }
-                            if is_resizing {
-                                st.states.set(xdg_toplevel::State::Resizing);
-                            } else {
-                                st.states.unset(xdg_toplevel::State::Resizing);
-                            }
-                            st.decoration_mode = Some(dec_mode);
-                        });
-                        // During interactive pointer resize, throttle size-only configures until
-                        // the client commits the previous size so high-rate motion never builds an
-                        // IPC configure backlog (`niri` `ConfigureIntent::Throttled`).
-                        let should_send = !is_resizing
-                            || float_changed
-                            || state_needs_configure
-                            || toplevel_ready_for_interactive_resize_configure(toplevel);
-                        if should_send {
-                            toplevel.send_pending_configure();
                         }
+                        if is_max {
+                            st.states.set(xdg_toplevel::State::Maximized);
+                        } else {
+                            st.states.unset(xdg_toplevel::State::Maximized);
+                        }
+                        if is_fs {
+                            st.states.set(xdg_toplevel::State::Fullscreen);
+                        } else {
+                            st.states.unset(xdg_toplevel::State::Fullscreen);
+                        }
+                        if is_resizing {
+                            st.states.set(xdg_toplevel::State::Resizing);
+                        } else {
+                            st.states.unset(xdg_toplevel::State::Resizing);
+                        }
+                        st.decoration_mode = Some(dec_mode);
+                    });
+                    // During interactive pointer resize, throttle size-only configures until
+                    // the client commits the previous size so high-rate motion never builds an
+                    // IPC configure backlog (`niri` `ConfigureIntent::Throttled`).
+                    let should_send = !is_resizing
+                        || float_changed
+                        || state_needs_configure
+                        || toplevel_ready_for_interactive_resize_configure(toplevel);
+                    if should_send {
+                        toplevel.send_pending_configure();
                     }
                 }
             }
@@ -3030,6 +3061,14 @@ impl KomaState {
             y: self.pointer_location.y - ws_origin.y,
         };
 
+        let border_inset = {
+            let border = &self.lua_sandbox.config_snapshot().appearance.border;
+            if border.enabled {
+                (border.width.max(0.0) * 2.0).round() as u32
+            } else {
+                0
+            }
+        };
         let is_active_or_special_ws =
             ws_id == self.active_ws_id || Some(&ws_id) == self.active_special_ws_id.as_ref();
         let is_floating = if let Some(ws) = self.workspaces.get_mut(&ws_id) {
@@ -3048,6 +3087,23 @@ impl KomaState {
                 initial_rules.default_width,
                 now_ms,
             );
+            // A floating client advertising `set_min_size` (e.g. Electron / Linux QQ) without an
+            // explicit size rule must receive an outer frame large enough that `inner_rect` meets
+            // its minimum dimensions instead of clipping the right/bottom controls (`komawm/koma#143`).
+            if floated && !has_explicit_size && (min_sz.0 > 0 || min_sz.1 > 0) {
+                let min_outer_w = if min_sz.0 > 0 {
+                    min_sz.0.saturating_add(border_inset)
+                } else {
+                    0
+                };
+                let min_outer_h = if min_sz.1 > 0 {
+                    min_sz.1.saturating_add(border_inset)
+                } else {
+                    0
+                };
+                let _ =
+                    ws.ensure_floating_min_outer_size(unmapped.win_id, min_outer_w, min_outer_h);
+            }
             if focus_new || !is_active_or_special_ws || prev_focused.is_none() {
                 match initial_rules.open_mode {
                     Some(OpenMode::Fullscreen) => {
@@ -6423,6 +6479,28 @@ impl KomaState {
         self.focus_active_deck_window();
         self.sync_foreign_toplevels();
         self.queue_redraw();
+    }
+}
+
+/// Computes `xdg_toplevel.configure_bounds` for a toplevel on `viewport`: full output size when
+/// fullscreen, or the non-exclusive work area minus border inset otherwise.
+#[must_use]
+pub fn toplevel_bounds_for_window(
+    viewport: LogicalViewport,
+    is_fullscreen: bool,
+    border_inset: u32,
+) -> Size<i32, Logical> {
+    if is_fullscreen {
+        Size::from((
+            viewport.width.max(48) as i32,
+            viewport.height.max(48) as i32,
+        ))
+    } else {
+        let wa = viewport.work_area_rect();
+        Size::from((
+            wa.w.saturating_sub(border_inset).max(48) as i32,
+            wa.h.saturating_sub(border_inset).max(48) as i32,
+        ))
     }
 }
 

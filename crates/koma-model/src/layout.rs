@@ -153,6 +153,40 @@ impl FloatingStack {
         LogicalRect::new(x, y, w, h)
     }
 
+    /// Expands an existing floating window's outer frame so it is at least `(min_w, min_h)`
+    /// (clamped to the work area) while keeping the window inside the work area.
+    pub fn ensure_min_size(
+        &mut self,
+        win_id: WindowId,
+        min_w: u32,
+        min_h: u32,
+        viewport: LogicalViewport,
+    ) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.win_id == win_id) else {
+            return false;
+        };
+        let wa = viewport.work_area_rect();
+        let target_w = if min_w > 0 {
+            entry.rect.w.max(min_w.min(wa.w.max(1)))
+        } else {
+            entry.rect.w
+        };
+        let target_h = if min_h > 0 {
+            entry.rect.h.max(min_h.min(wa.h.max(1)))
+        } else {
+            entry.rect.h
+        };
+        if target_w == entry.rect.w && target_h == entry.rect.h {
+            return false;
+        }
+        let max_x = wa.x.saturating_add(wa.w.saturating_sub(target_w) as i32);
+        let max_y = wa.y.saturating_add(wa.h.saturating_sub(target_h) as i32);
+        let next_x = entry.rect.x.clamp(wa.x, max_x.max(wa.x));
+        let next_y = entry.rect.y.clamp(wa.y, max_y.max(wa.y));
+        entry.rect = LogicalRect::new(next_x, next_y, target_w, target_h);
+        true
+    }
+
     /// Computes the detached floating drag card rectangle when untiling a `Dwindle`/`Scrolling`
     /// window during `Mod + MouseLeft` drag, preserving proportional grab hotspot (`MAPDRAGHOTSPOT`
     /// in `Hyprland/src/layout/supplementary/DragController.cpp` lines 97-111).
