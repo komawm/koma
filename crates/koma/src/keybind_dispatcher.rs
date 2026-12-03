@@ -2360,12 +2360,7 @@ pub fn execute_action_descriptor(
                 .get(&ws_id)
                 .and_then(WorkspaceState::active_window);
             if let Some(id) = active_id {
-                if let Some(ws) = state.workspaces.get_mut(&ws_id) {
-                    ws.toggle_fullscreen(id);
-                }
-                state.sync_workspace_geometries(&ws_id);
-                state.sync_foreign_toplevels();
-                state.queue_redraw();
+                state.toggle_window_fullscreen(id);
             }
         }
 

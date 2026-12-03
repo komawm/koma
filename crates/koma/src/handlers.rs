@@ -361,8 +361,7 @@ impl CompositorHandler for KomaState {
                 self.sync_workspace_geometries(&ws_id);
             } else if let Some(toplevel) = self.mapped_windows[idx].window.toplevel()
                 && toplevel.has_pending_changes()
-                && (self.active_resize_ws.as_ref() != Some(&ws_id)
-                    || crate::state::toplevel_ready_for_interactive_resize_configure(toplevel))
+                && crate::state::toplevel_ready_for_interactive_resize_configure(toplevel)
             {
                 toplevel.send_pending_configure();
             }
@@ -641,7 +640,9 @@ impl XdgShellHandler for KomaState {
         let wl_surface = surface.wl_surface();
         if let Some(win_id) = find_mapped_window_id(self, wl_surface) {
             if self.is_maximize_suppressed_for_mapped(win_id) {
-                surface.send_configure();
+                if crate::state::toplevel_has_no_unacked_configures(&surface) {
+                    surface.send_configure();
+                }
             } else {
                 self.set_window_maximized(win_id, true);
             }
