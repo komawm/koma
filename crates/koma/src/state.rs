@@ -2724,14 +2724,21 @@ impl KomaState {
         };
 
         let wa = viewport.work_area_rect();
-        let scrolling_target_w = ws_cfg
-            .filter(|ws| ws.layout_mode == koma_model::LayoutMode::Scrolling)
-            .and(initial_rules.default_width)
-            .map(|dw| {
-                dw.resolve_px(f64::from(wa.w))
-                    .round()
-                    .clamp(48.0, f64::from(wa.w.max(48))) as u32
-            });
+        let ws_origin = self.workspace_output_origin(&target_ws_id);
+        let cursor_logical = LogicalPoint {
+            x: self.pointer_location.x - ws_origin.x,
+            y: self.pointer_location.y - ws_origin.y,
+        };
+        let predicted_tiled = self
+            .workspaces
+            .get(&target_ws_id)
+            .map(|ws| {
+                ws.predict_initial_tiled_rect(Some(cursor_logical), initial_rules.default_width)
+            })
+            .unwrap_or(wa);
+        let will_auto_float_from_max = initial_rules.open_mode.is_none()
+            && ((max_sz.0 > 0 && max_sz.0 < predicted_tiled.w)
+                || (max_sz.1 > 0 && max_sz.1 < predicted_tiled.h));
 
         let (initial_size, configure_mode) = if initial_rules.open_mode
             == Some(OpenMode::Fullscreen)
@@ -2760,17 +2767,11 @@ impl KomaState {
                 None
             };
             (sz, InitialConfigureMode::Floating)
-        } else if initial_rules.open_mode.is_none()
-            && scrolling_target_w.is_none()
-            && (max_sz.0 > 0 && max_sz.1 > 0)
-        {
+        } else if will_auto_float_from_max {
             (None, InitialConfigureMode::Tiled)
         } else {
-            let inner_w = scrolling_target_w.map_or_else(
-                || wa.w.saturating_sub(24).max(64),
-                |w| w.saturating_sub(border_inset).max(48),
-            );
-            let inner_h = wa.h.saturating_sub(24).max(64);
+            let inner_w = predicted_tiled.w.saturating_sub(border_inset).max(48);
+            let inner_h = predicted_tiled.h.saturating_sub(border_inset).max(48);
             let base = LogicalRect::new(0, 0, inner_w, inner_h);
             let target = if size_limits_tiled {
                 hints.clamp_rect(base)
@@ -2782,6 +2783,16 @@ impl KomaState {
                 InitialConfigureMode::Tiled,
             )
         };
+
+        // Deliver output membership and fractional scale BEFORE the initial configure so native
+        // Wayland (Electron/Ozone) and xwayland-satellite clients pick the right buffer scale on
+        // their very first frame instead of committing an oversized scale-1 buffer (`komawm/koma#143`).
+        let target_output = self.output_for_workspace(&target_ws_id);
+        let target_scale = target_output
+            .as_ref()
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or(viewport.scale);
+        self.sync_surface_tree_output_and_scale(&wl_surface, target_output.as_ref(), target_scale);
 
         let target_bounds = toplevel_bounds_for_window(
             viewport,
@@ -3050,6 +3061,14 @@ impl KomaState {
             y: self.pointer_location.y - ws_origin.y,
         };
 
+        let border_inset = {
+            let border = &self.lua_sandbox.config_snapshot().appearance.border;
+            if border.enabled {
+                (border.width.max(0.0) * 2.0).round() as u32
+            } else {
+                0
+            }
+        };
         let is_active_or_special_ws =
             ws_id == self.active_ws_id || Some(&ws_id) == self.active_special_ws_id.as_ref();
         let is_floating = if let Some(ws) = self.workspaces.get_mut(&ws_id) {
@@ -3068,6 +3087,23 @@ impl KomaState {
                 initial_rules.default_width,
                 now_ms,
             );
+            // A floating client advertising `set_min_size` (e.g. Electron / Linux QQ) without an
+            // explicit size rule must receive an outer frame large enough that `inner_rect` meets
+            // its minimum dimensions instead of clipping the right/bottom controls (`komawm/koma#143`).
+            if floated && !has_explicit_size && (min_sz.0 > 0 || min_sz.1 > 0) {
+                let min_outer_w = if min_sz.0 > 0 {
+                    min_sz.0.saturating_add(border_inset)
+                } else {
+                    0
+                };
+                let min_outer_h = if min_sz.1 > 0 {
+                    min_sz.1.saturating_add(border_inset)
+                } else {
+                    0
+                };
+                let _ =
+                    ws.ensure_floating_min_outer_size(unmapped.win_id, min_outer_w, min_outer_h);
+            }
             if focus_new || !is_active_or_special_ws || prev_focused.is_none() {
                 match initial_rules.open_mode {
                     Some(OpenMode::Fullscreen) => {
@@ -5921,7 +5957,11 @@ impl KomaState {
         let slot = event.slot();
         if let Ok(id) = u32::try_from(i32::from(slot)) {
             self.active_physical_touch_slots.insert(id);
-            if self.active_touch_emulation.as_ref().is_some_and(|e| e.slot_id == id) {
+            if self
+                .active_touch_emulation
+                .as_ref()
+                .is_some_and(|e| e.slot_id == id)
+            {
                 self.cancel_touch_emulation("physical_touch_slot_collision");
             }
         }

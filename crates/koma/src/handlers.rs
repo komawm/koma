@@ -350,8 +350,32 @@ impl CompositorHandler for KomaState {
             // sends `set_min_size` right after every settled configure. A tiled box below that
             // minimum can never be honoured, so refresh the hints and re-run the geometry sync.
             let (min_sz, max_sz) = read_toplevel_min_max_size(&root_surface);
+            let is_floating_mapped = self.mapped_windows[idx].is_floating;
+            let border_inset = {
+                let border = &self.lua_sandbox.config_snapshot().appearance.border;
+                if border.enabled {
+                    (border.width.max(0.0) * 2.0).round() as u32
+                } else {
+                    0
+                }
+            };
             let hints_changed = self.workspaces.get_mut(&ws_id).is_some_and(|ws| {
-                ws.set_size_hints(win_id, koma_model::SizeHints::from_min_max(min_sz, max_sz))
+                let changed =
+                    ws.set_size_hints(win_id, koma_model::SizeHints::from_min_max(min_sz, max_sz));
+                if changed && is_floating_mapped && (min_sz.0 > 0 || min_sz.1 > 0) {
+                    let min_outer_w = if min_sz.0 > 0 {
+                        min_sz.0.saturating_add(border_inset)
+                    } else {
+                        0
+                    };
+                    let min_outer_h = if min_sz.1 > 0 {
+                        min_sz.1.saturating_add(border_inset)
+                    } else {
+                        0
+                    };
+                    let _ = ws.ensure_floating_min_outer_size(win_id, min_outer_w, min_outer_h);
+                }
+                changed
             });
             let now = self.elapsed_ms();
             if let Some(ws) = self.workspaces.get_mut(&ws_id) {
