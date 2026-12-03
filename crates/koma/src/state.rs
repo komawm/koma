@@ -922,8 +922,13 @@ pub struct KomaState {
     pub dnd_drag: Option<ActiveDnd>,
     /// Active pointer-to-touch (`BTN_LEFT` -> `wl_touch`) emulation session.
     pub active_touch_emulation: Option<ActiveTouchEmulation>,
-    /// Physical touch slots currently pressed on `seat0`, kept disjoint from emulated slots.
-    pub active_physical_touch_slots: std::collections::BTreeSet<u32>,
+    /// Maps each active physical touch contact's raw device slot to the disjoint seat
+    /// `wl_touch` slot forwarded to Smithay, preventing collisions with pointer emulation.
+    pub active_physical_touch_slots: std::collections::BTreeMap<i32, u32>,
+    /// Last logical location per active physical raw touch slot, used to prime Smithay's
+    /// `pending_frame` on hardware `TouchCancel` so `TouchHandle::cancel` clears every focus.
+    pub(crate) active_physical_touch_locations:
+        std::collections::BTreeMap<i32, Point<f64, Logical>>,
     /// Set when `SeatHandler::focus_changed` runs while `SeatHandle::Pointer` is locked
     /// (e.g. `PopupPointerGrab::unset` -> `unset_keyboard_grab` -> `keyboard.set_focus`) so
     /// pointer constraint reconciliation runs immediately once the outer pointer call exits.
@@ -1211,7 +1216,8 @@ impl KomaState {
             cursor_anim_generation: 0,
             dnd_drag: None,
             active_touch_emulation: None,
-            active_physical_touch_slots: std::collections::BTreeSet::new(),
+            active_physical_touch_slots: std::collections::BTreeMap::new(),
+            active_physical_touch_locations: std::collections::BTreeMap::new(),
             pending_pointer_constraint_break: false,
             output_layout: OutputLayout::new(),
             output_workspaces: HashMap::new(),
@@ -2594,6 +2600,33 @@ impl KomaState {
             .unwrap_or(false)
     }
 
+    /// Returns `true` if `seat_slot` is currently held by either pointer-to-touch emulation
+    /// or an active physical touch contact.
+    #[must_use]
+    pub fn is_touch_seat_slot_in_use(&self, seat_slot: u32) -> bool {
+        self.active_touch_emulation
+            .as_ref()
+            .is_some_and(|active| active.slot_id == seat_slot)
+            || self
+                .active_physical_touch_slots
+                .values()
+                .any(|&used| used == seat_slot)
+    }
+
+    /// Allocates a free Smithay `wl_touch` seat slot disjoint from all currently active
+    /// physical and pointer-emulated touch contacts. Prefers `preferred` when unused.
+    #[must_use]
+    pub fn allocate_touch_seat_slot(&self, preferred: Option<u32>) -> u32 {
+        if let Some(pref) = preferred
+            && !self.is_touch_seat_slot_in_use(pref)
+        {
+            return pref;
+        }
+        (0_u32..)
+            .find(|&slot| !self.is_touch_seat_slot_in_use(slot))
+            .unwrap_or(0)
+    }
+
     pub fn cancel_touch_emulation(&mut self, reason: &'static str) {
         let Some(active) = self.active_touch_emulation.take() else {
             return;
@@ -2606,7 +2639,35 @@ impl KomaState {
         self.keybinds
             .suppressed_buttons
             .insert(crate::pointer_grabs::BTN_LEFT);
+        // `TouchHandle::cancel` cancels all active touch contacts on the seat.
+        let cancelled_physical: Vec<(u32, Point<f64, Logical>)> = self
+            .active_physical_touch_slots
+            .iter()
+            .map(|(raw, &seat_slot)| {
+                let loc = self
+                    .active_physical_touch_locations
+                    .get(raw)
+                    .copied()
+                    .unwrap_or(self.pointer_location);
+                (seat_slot, loc)
+            })
+            .collect();
+        self.active_physical_touch_slots.clear();
+        self.active_physical_touch_locations.clear();
         if let Some(touch) = self.touch() {
+            let now = smithay::backend::input::InputTime::now();
+            for (seat_slot, loc) in cancelled_physical {
+                let under = self.surface_under(loc);
+                touch.motion(
+                    self,
+                    under,
+                    &TouchMotionPayload {
+                        slot: smithay::backend::input::TouchSlot::from(Some(seat_slot)),
+                        location: loc,
+                        time: now,
+                    },
+                );
+            }
             let origin = self
                 .surface_global_origin(&active.surface)
                 .map(|root| root + active.subsurface_offset)
@@ -2619,7 +2680,7 @@ impl KomaState {
                 &TouchMotionPayload {
                     slot: smithay::backend::input::TouchSlot::from(Some(active.slot_id)),
                     location: self.pointer_location,
-                    time: smithay::backend::input::InputTime::now(),
+                    time: now,
                 },
             );
             touch.cancel(self);
@@ -5869,6 +5930,17 @@ impl KomaState {
         let Some(pos) = self.resolve_touch_position::<B, _>(&event) else {
             return;
         };
+        self.handle_physical_touch_down_at(event.slot(), pos, event.time());
+    }
+
+    /// Forwards a physical touch-down event at `pos`, mapping its raw device slot to a
+    /// seat slot disjoint from any active emulated or physical contact.
+    pub fn handle_physical_touch_down_at(
+        &mut self,
+        raw_slot: smithay::backend::input::TouchSlot,
+        pos: Point<f64, Logical>,
+        time: smithay::backend::input::InputTime,
+    ) {
         let Some(touch) = self.touch() else {
             return;
         };
@@ -5877,18 +5949,23 @@ impl KomaState {
         }
         let under = self.surface_under(pos);
         let serial = SERIAL_COUNTER.next_serial();
-        let slot = event.slot();
-        if let Ok(id) = u32::try_from(i32::from(slot)) {
-            self.active_physical_touch_slots.insert(id);
-        }
+        let raw_key = i32::from(raw_slot);
+        let seat_slot = if let Some(&existing) = self.active_physical_touch_slots.get(&raw_key) {
+            existing
+        } else {
+            let allocated = self.allocate_touch_seat_slot(u32::try_from(raw_key).ok());
+            self.active_physical_touch_slots.insert(raw_key, allocated);
+            allocated
+        };
+        self.active_physical_touch_locations.insert(raw_key, pos);
         touch.down(
             self,
             under,
             &TouchDownPayload {
-                slot,
+                slot: smithay::backend::input::TouchSlot::from(Some(seat_slot)),
                 location: pos,
                 serial,
-                time: event.time(),
+                time,
             },
         );
     }
@@ -5904,6 +5981,21 @@ impl KomaState {
         let Some(pos) = self.resolve_touch_position::<B, _>(&event) else {
             return;
         };
+        self.handle_physical_touch_motion_at(event.slot(), pos, event.time());
+    }
+
+    /// Forwards a physical touch-motion event using its mapped seat slot.
+    pub fn handle_physical_touch_motion_at(
+        &mut self,
+        raw_slot: smithay::backend::input::TouchSlot,
+        pos: Point<f64, Logical>,
+        time: smithay::backend::input::InputTime,
+    ) {
+        let raw_key = i32::from(raw_slot);
+        let Some(&seat_slot) = self.active_physical_touch_slots.get(&raw_key) else {
+            return;
+        };
+        self.active_physical_touch_locations.insert(raw_key, pos);
         let Some(touch) = self.touch() else {
             return;
         };
@@ -5921,9 +6013,9 @@ impl KomaState {
             self,
             under,
             &TouchMotionPayload {
-                slot: event.slot(),
+                slot: smithay::backend::input::TouchSlot::from(Some(seat_slot)),
                 location: pos,
-                time: event.time(),
+                time,
             },
         );
     }
@@ -5933,20 +6025,30 @@ impl KomaState {
         if self.keybind_overlay_is_open() && !self.is_locked_or_abandoned() {
             return;
         }
+        self.handle_physical_touch_up_raw(event.slot(), event.time());
+    }
+
+    /// Forwards a physical touch-up event using its mapped seat slot and clears the mapping.
+    pub fn handle_physical_touch_up_raw(
+        &mut self,
+        raw_slot: smithay::backend::input::TouchSlot,
+        time: smithay::backend::input::InputTime,
+    ) {
+        let raw_key = i32::from(raw_slot);
+        let Some(seat_slot) = self.active_physical_touch_slots.remove(&raw_key) else {
+            return;
+        };
+        self.active_physical_touch_locations.remove(&raw_key);
         let Some(touch) = self.touch() else {
             return;
         };
-        let slot = event.slot();
-        if let Ok(id) = u32::try_from(i32::from(slot)) {
-            self.active_physical_touch_slots.remove(&id);
-        }
         let serial = SERIAL_COUNTER.next_serial();
         touch.up(
             self,
             &TouchUpPayload {
-                slot,
+                slot: smithay::backend::input::TouchSlot::from(Some(seat_slot)),
                 serial,
-                time: event.time(),
+                time,
             },
         );
     }
@@ -5958,8 +6060,57 @@ impl KomaState {
     }
 
     pub fn handle_touch_cancel(&mut self) {
+        let cancelled_physical: Vec<(u32, Point<f64, Logical>)> = self
+            .active_physical_touch_slots
+            .iter()
+            .map(|(raw, &seat_slot)| {
+                let loc = self
+                    .active_physical_touch_locations
+                    .get(raw)
+                    .copied()
+                    .unwrap_or(self.pointer_location);
+                (seat_slot, loc)
+            })
+            .collect();
         self.active_physical_touch_slots.clear();
+        self.active_physical_touch_locations.clear();
+        let cancelled_emul = self.active_touch_emulation.take();
+        if cancelled_emul.is_some() {
+            self.keybinds
+                .suppressed_buttons
+                .insert(crate::pointer_grabs::BTN_LEFT);
+        }
         if let Some(touch) = self.touch() {
+            let now = smithay::backend::input::InputTime::now();
+            // Prime Smithay's `pending_frame` for every active contact so `TouchHandle::cancel`
+            // delivers `wl_touch.cancel` and clears every slot focus even after a prior `frame`.
+            for (seat_slot, loc) in cancelled_physical {
+                let under = self.surface_under(loc);
+                touch.motion(
+                    self,
+                    under,
+                    &TouchMotionPayload {
+                        slot: smithay::backend::input::TouchSlot::from(Some(seat_slot)),
+                        location: loc,
+                        time: now,
+                    },
+                );
+            }
+            if let Some(active) = cancelled_emul {
+                let origin = self
+                    .surface_global_origin(&active.surface)
+                    .map(|root| root + active.subsurface_offset)
+                    .unwrap_or(active.origin);
+                touch.motion(
+                    self,
+                    Some((active.surface, origin)),
+                    &TouchMotionPayload {
+                        slot: smithay::backend::input::TouchSlot::from(Some(active.slot_id)),
+                        location: self.pointer_location,
+                        time: now,
+                    },
+                );
+            }
             touch.cancel(self);
         }
     }

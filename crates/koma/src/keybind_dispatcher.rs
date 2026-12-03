@@ -1307,9 +1307,7 @@ pub fn process_pointer_button_event(
             .surface_global_origin(&surface)
             .map(|root| origin - root)
             .unwrap_or_default();
-        let slot_id = (0_u32..)
-            .find(|s| !state.active_physical_touch_slots.contains(s))
-            .unwrap_or(0);
+        let slot_id = state.allocate_touch_seat_slot(None);
         state.active_touch_emulation = Some(ActiveTouchEmulation {
             win_id,
             surface: surface.clone(),

@@ -9542,7 +9542,7 @@ mod pointer_to_touch_emulation_tests {
             Point::from((f64::from(rect.x) + 40.0, f64::from(rect.y) + 40.0));
 
         // Simulate physical touch holding slot 0 before pointer touch emulation begins.
-        env.state.active_physical_touch_slots.insert(0);
+        env.state.active_physical_touch_slots.insert(0, 0);
         process_pointer_button_event(
             &mut env.state,
             BTN_LEFT,
@@ -9589,6 +9589,288 @@ mod pointer_to_touch_emulation_tests {
             ButtonState::Released,
             InputTime::from_millis(130),
             false,
+        );
+    }
+
+    #[test]
+    fn issue_139_emulated_and_physical_touches_keep_disjoint_slots_across_orders_and_cancel() {
+        use crate::keybind_dispatcher::process_pointer_button_event;
+        use smithay::backend::input::{ButtonState, TouchSlot};
+
+        let mut env = ClientEnv::new();
+        crate::config_watcher::reload_from_lua_source(
+            &mut env.state,
+            std::path::Path::new("/tmp/init.lua"),
+            std::path::Path::new("/tmp"),
+            r#"
+            koma.rule.window({
+                name = "touch-disjoint",
+                matches = { { app_id = "^touch\\.disjoint$" } },
+                emulate_touch = true,
+            })
+            "#,
+            false,
+        )
+        .expect("apply touch rule");
+
+        let (surf, _xdg, _tl) =
+            spawn_unmapped_toplevel(&mut env, "TouchDisjoint", "touch.disjoint");
+        attach_shm_buffer_and_commit(&mut env, &surf, 600, 400);
+        let rect = env.state.mapped_windows.last().expect("mapped").rect;
+        let emul_start = Point::from((f64::from(rect.x) + 40.0, f64::from(rect.y) + 40.0));
+        let phys_start = Point::from((f64::from(rect.x) + 120.0, f64::from(rect.y) + 80.0));
+
+        assert!(!env.client.touches.is_empty(), "client must bind wl_touch");
+
+        // === Case 1: emulated starts first (slot 0), physical raw slot 0 arrives, release emulated first ===
+        env.state
+            .handle_pointer_absolute_motion(emul_start, InputTime::from_millis(9));
+        env.pump();
+        env.client.touch_events.clear();
+        process_pointer_button_event(
+            &mut env.state,
+            BTN_LEFT,
+            ButtonState::Pressed,
+            InputTime::from_millis(10),
+            false,
+        );
+        env.pump();
+        let emul_slot = env
+            .state
+            .active_touch_emulation
+            .as_ref()
+            .expect("emulation active")
+            .slot_id as i32;
+        assert_eq!(emul_slot, 0);
+
+        env.state.handle_physical_touch_down_at(
+            TouchSlot::from(Some(0)),
+            phys_start,
+            InputTime::from_millis(12),
+        );
+        env.state.handle_touch_frame();
+        env.pump();
+
+        let phys_slot = *env
+            .state
+            .active_physical_touch_slots
+            .get(&0)
+            .expect("physical raw slot 0 mapped") as i32;
+        assert_ne!(
+            phys_slot, emul_slot,
+            "physical touch with raw slot 0 must not collide with active emulated slot {emul_slot}"
+        );
+        assert!(
+            env.client
+                .touch_events
+                .iter()
+                .any(|e| matches!(e, CapturedTouchEvent::Down { id, .. } if *id == emul_slot))
+                && env
+                    .client
+                    .touch_events
+                    .iter()
+                    .any(|e| matches!(e, CapturedTouchEvent::Down { id, .. } if *id == phys_slot)),
+            "expected independent Down events for emulated and physical slots: {:?}",
+            env.client.touch_events
+        );
+
+        // Motion on both contacts stays independent.
+        env.client.touch_events.clear();
+        env.state.handle_pointer_absolute_motion(
+            Point::from((emul_start.x + 10.0, emul_start.y + 5.0)),
+            InputTime::from_millis(14),
+        );
+        env.state.handle_physical_touch_motion_at(
+            TouchSlot::from(Some(0)),
+            Point::from((phys_start.x + 15.0, phys_start.y + 10.0)),
+            InputTime::from_millis(15),
+        );
+        env.state.handle_touch_frame();
+        env.pump();
+        assert!(
+            env.client
+                .touch_events
+                .iter()
+                .any(|e| matches!(e, CapturedTouchEvent::Motion { id, .. } if *id == emul_slot)),
+            "missing emulated motion on slot {emul_slot}: {:?}",
+            env.client.touch_events
+        );
+        assert!(
+            env.client
+                .touch_events
+                .iter()
+                .any(|e| matches!(e, CapturedTouchEvent::Motion { id, .. } if *id == phys_slot)),
+            "missing physical motion on slot {phys_slot}: {:?}",
+            env.client.touch_events
+        );
+
+        // Release emulated first -> physical contact must remain alive and deliver motion + up on phys_slot.
+        env.client.touch_events.clear();
+        process_pointer_button_event(
+            &mut env.state,
+            BTN_LEFT,
+            ButtonState::Released,
+            InputTime::from_millis(16),
+            false,
+        );
+        env.pump();
+        assert!(env.state.active_touch_emulation.is_none());
+        assert_eq!(
+            env.state.active_physical_touch_slots.get(&0).copied(),
+            Some(phys_slot as u32)
+        );
+        assert!(
+            env.client
+                .touch_events
+                .iter()
+                .any(|e| matches!(e, CapturedTouchEvent::Up { id, .. } if *id == emul_slot))
+                && !env
+                    .client
+                    .touch_events
+                    .iter()
+                    .any(|e| matches!(e, CapturedTouchEvent::Up { id, .. } if *id == phys_slot)),
+            "releasing emulated slot must not end physical slot: {:?}",
+            env.client.touch_events
+        );
+
+        env.client.touch_events.clear();
+        env.state.handle_physical_touch_motion_at(
+            TouchSlot::from(Some(0)),
+            Point::from((phys_start.x + 25.0, phys_start.y + 12.0)),
+            InputTime::from_millis(17),
+        );
+        env.state
+            .handle_physical_touch_up_raw(TouchSlot::from(Some(0)), InputTime::from_millis(18));
+        env.state.handle_touch_frame();
+        env.pump();
+        assert!(env.state.active_physical_touch_slots.is_empty());
+        assert!(
+            env.client
+                .touch_events
+                .iter()
+                .any(|e| matches!(e, CapturedTouchEvent::Motion { id, .. } if *id == phys_slot))
+                && env
+                    .client
+                    .touch_events
+                    .iter()
+                    .any(|e| matches!(e, CapturedTouchEvent::Up { id, .. } if *id == phys_slot)),
+            "physical slot must continue delivering motion and up after emulated release: {:?}",
+            env.client.touch_events
+        );
+
+        // === Case 2: emulated starts first, physical raw slot 0 arrives, release physical first ===
+        env.state
+            .handle_pointer_absolute_motion(emul_start, InputTime::from_millis(29));
+        env.pump();
+        env.client.touch_events.clear();
+        process_pointer_button_event(
+            &mut env.state,
+            BTN_LEFT,
+            ButtonState::Pressed,
+            InputTime::from_millis(30),
+            false,
+        );
+        env.state.handle_physical_touch_down_at(
+            TouchSlot::from(Some(0)),
+            phys_start,
+            InputTime::from_millis(32),
+        );
+        env.state.handle_touch_frame();
+        env.pump();
+        let emul_slot2 = env.state.active_touch_emulation.as_ref().unwrap().slot_id as i32;
+        let phys_slot2 = *env.state.active_physical_touch_slots.get(&0).unwrap() as i32;
+        assert_ne!(emul_slot2, phys_slot2);
+
+        // Release physical first -> emulated contact must remain alive and deliver motion + up on emul_slot2.
+        env.client.touch_events.clear();
+        env.state
+            .handle_physical_touch_up_raw(TouchSlot::from(Some(0)), InputTime::from_millis(34));
+        env.state.handle_touch_frame();
+        env.pump();
+        assert!(env.state.active_physical_touch_slots.is_empty());
+        assert!(env.state.active_touch_emulation.is_some());
+        assert!(
+            env.client
+                .touch_events
+                .iter()
+                .any(|e| matches!(e, CapturedTouchEvent::Up { id, .. } if *id == phys_slot2))
+                && !env
+                    .client
+                    .touch_events
+                    .iter()
+                    .any(|e| matches!(e, CapturedTouchEvent::Up { id, .. } if *id == emul_slot2)),
+            "releasing physical slot must not end emulated slot: {:?}",
+            env.client.touch_events
+        );
+
+        env.client.touch_events.clear();
+        env.state.handle_pointer_absolute_motion(
+            Point::from((emul_start.x + 8.0, emul_start.y + 4.0)),
+            InputTime::from_millis(35),
+        );
+        process_pointer_button_event(
+            &mut env.state,
+            BTN_LEFT,
+            ButtonState::Released,
+            InputTime::from_millis(36),
+            false,
+        );
+        env.pump();
+        assert!(env.state.active_touch_emulation.is_none());
+        assert!(
+            env.client
+                .touch_events
+                .iter()
+                .any(|e| matches!(e, CapturedTouchEvent::Motion { id, .. } if *id == emul_slot2))
+                && env
+                    .client
+                    .touch_events
+                    .iter()
+                    .any(|e| matches!(e, CapturedTouchEvent::Up { id, .. } if *id == emul_slot2)),
+            "emulated slot must continue delivering motion and up after physical release: {:?}",
+            env.client.touch_events
+        );
+
+        // === Case 3: physical down first (slot 0), then emulated down (slot 1), then cancel clears all ===
+        env.state
+            .handle_pointer_absolute_motion(emul_start, InputTime::from_millis(49));
+        env.pump();
+        env.client.touch_events.clear();
+        env.state.handle_physical_touch_down_at(
+            TouchSlot::from(Some(0)),
+            phys_start,
+            InputTime::from_millis(50),
+        );
+        env.state.handle_touch_frame();
+        process_pointer_button_event(
+            &mut env.state,
+            BTN_LEFT,
+            ButtonState::Pressed,
+            InputTime::from_millis(52),
+            false,
+        );
+        env.pump();
+        assert_eq!(
+            env.state.active_physical_touch_slots.get(&0).copied(),
+            Some(0)
+        );
+        assert_eq!(
+            env.state.active_touch_emulation.as_ref().map(|a| a.slot_id),
+            Some(1)
+        );
+
+        env.client.touch_events.clear();
+        env.state.handle_touch_cancel();
+        env.pump();
+        assert!(env.state.active_physical_touch_slots.is_empty());
+        assert!(env.state.active_touch_emulation.is_none());
+        assert!(
+            env.client
+                .touch_events
+                .iter()
+                .any(|e| matches!(e, CapturedTouchEvent::Cancel)),
+            "cancel must emit wl_touch.cancel and clear mappings: {:?}",
+            env.client.touch_events
         );
     }
 }
