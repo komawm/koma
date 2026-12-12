@@ -2976,6 +2976,49 @@ fn ext_workspace_states_track_compositor_initiated_workspace_switches() {
     );
 }
 
+/// `KOM-0097`: activation that lands on another workspace must move the output assignment.
+///
+/// Bars read `active_ws_id` (`scene.inventory` reports it as `focused`), while both render
+/// backends draw `output_workspaces` through `active_workspace_for_output`. Updating only
+/// `active_ws_id` made a Waybar tray restore highlight the target workspace while the screen
+/// kept drawing the old one, so assert both pointers move together.
+#[test]
+fn activation_carries_the_output_to_the_windows_workspace() {
+    let mut env = ClientEnv::new();
+    let ws1 = env.state.active_ws_id.clone();
+    let ws2 = env.state.ensure_workspace_by_name_or_id("2");
+
+    // Map the window on `ws2`, then go back: the output now explicitly displays `ws1`, so
+    // `active_workspace_for_output` no longer falls back to `active_ws_id`.
+    assert!(env.state.focus_workspace(&ws2));
+    let (_surface, _xdg_surface, _toplevel) = env.spawn_window("Chat", "com.tencent.qq");
+    env.pump();
+    let win_id = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.app_id == "com.tencent.qq")
+        .map(|m| m.win_id)
+        .expect("the chat window must map on workspace 2");
+    assert!(env.state.focus_workspace(&ws1));
+    let output = env.state.focused_output_name().expect("test output");
+    assert_eq!(env.state.active_workspace_for_output(&output), ws1);
+
+    assert!(
+        env.state.activate_window_by_id(win_id),
+        "activation must find the mapped window"
+    );
+    assert_eq!(
+        env.state.active_ws_id, ws2,
+        "bars read active_ws_id as the focused workspace"
+    );
+    assert_eq!(
+        env.state.active_workspace_for_output(&output),
+        ws2,
+        "renderers read output_workspaces, so activation must reassign the output"
+    );
+}
+
 #[test]
 fn ext_workspace_visibility_follows_workspace_occupancy() {
     let mut env = ClientEnv::new();

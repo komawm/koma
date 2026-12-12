@@ -4203,12 +4203,18 @@ impl KomaState {
             let now_ms = self.elapsed_ms();
             self.focused_ondemand_layer = None;
             if let Some(hit_out) = self.output_at_point_strict(global_pos) {
-                self.focused_output_name = Some(hit_out.name());
+                let hit_out_name = hit_out.name();
+                self.focused_output_name = Some(hit_out_name.clone());
                 if !self
                     .workspaces
                     .get(&target_ws_id)
                     .is_some_and(|w| w.is_special)
                 {
+                    // Keep the output assignment and `active_ws_id` in step, like the other
+                    // click paths below: bars read `active_ws_id`, the renderers draw
+                    // `output_workspaces` (`active_workspace_for_output`).
+                    self.output_workspaces
+                        .insert(hit_out_name, target_ws_id.clone());
                     self.active_ws_id = target_ws_id.clone();
                 }
             }
@@ -6301,19 +6307,26 @@ impl KomaState {
         // Explicit activation always wins over a click-under-overlay focus override.
         self.overlay_click_focus = None;
 
-        if let Some(ws) = self.workspaces.get(&ws_id) {
-            if ws.is_special {
-                self.show_special_overlay(ws_id.clone());
-            } else if matches!(ws.presentation, PresentationTarget::Physical(_))
-                && self.active_ws_id != ws_id
-            {
-                self.dismiss_special_overlay();
-                self.active_ws_id = ws_id.clone();
-            } else if self.active_special_ws_id.is_some()
-                && self.active_special_ws_id.as_ref() != Some(&ws_id)
-            {
-                self.dismiss_special_overlay();
-            }
+        // Activation can carry the display to another workspace, and Koma keeps two pointers
+        // for that: bars read `active_ws_id` (`scene.inventory` `focused`), while both render
+        // backends draw `output_workspaces` through `active_workspace_for_output`. Only
+        // `focus_workspace` writes both, together with the workspace's presentation target,
+        // its geometries, the switch transition and the `workspace.activated` event, so the
+        // switch has to go through it — assigning `active_ws_id` alone left the bar on the
+        // target workspace and the screen on the old one (KOM-0097).
+        let ws_is_special = self.workspaces.get(&ws_id).is_some_and(|ws| ws.is_special);
+        let ws_is_physical = self
+            .workspaces
+            .get(&ws_id)
+            .is_some_and(|ws| matches!(ws.presentation, PresentationTarget::Physical(_)));
+        if ws_is_special {
+            self.show_special_overlay(ws_id.clone());
+        } else if ws_is_physical && self.active_ws_id != ws_id {
+            self.focus_workspace(&ws_id);
+        } else if self.active_special_ws_id.is_some()
+            && self.active_special_ws_id.as_ref() != Some(&ws_id)
+        {
+            self.dismiss_special_overlay();
         }
 
         let now_ms = self.elapsed_ms();
