@@ -7400,7 +7400,7 @@ fn issue_118_fullscreen_window_is_configured_to_the_full_output_without_border_i
     );
     let border_inset = (border.width.max(0.0) * 2.0).round() as i32;
 
-    let windowed = *env.client.toplevel_configures[&tl_id]
+    let _windowed = *env.client.toplevel_configures[&tl_id]
         .last()
         .expect("windowed configure");
 
