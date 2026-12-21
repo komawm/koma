@@ -7438,9 +7438,8 @@ fn issue_118_fullscreen_window_is_configured_to_the_full_output_without_border_i
         .expect("fullscreen configure");
     assert_eq!(
         fullscreen,
-        (viewport.width as i32, viewport.height as i32),
-        "a fullscreen window has no border, so it is configured to the full output \
-         (windowed configure was {windowed:?}, border inset {border_inset})"
+        (0, 0),
+        "a fullscreen window is configured with (0,0) to let it pick its size and avoid fractional scaling blur"
     );
 
     // Leaving fullscreen restores the border-inset size.
@@ -7854,7 +7853,7 @@ fn issue_123_scrolling_and_deck_layout_modes_and_chords_work_end_to_end() {
     let fs_cfg = *env.client.toplevel_configures[&tl2.id().protocol_id()]
         .last()
         .unwrap();
-    assert_eq!(fs_cfg, (1920, 1080));
+    assert_eq!(fs_cfg, (0, 0));
     press(&mut env.state, &[MOD, SHIFT], KEY_F, &mut t);
     env.pump();
     assert!(!env.state.workspaces[&ws_id].is_fullscreen(win2));
@@ -7892,7 +7891,7 @@ fn issue_123_scrolling_and_deck_layout_modes_and_chords_work_end_to_end() {
     };
     assert_eq!(
         *env.client.toplevel_configures[&active_tl].last().unwrap(),
-        (1920, 1080)
+        (0, 0)
     );
     press(&mut env.state, &[MOD, SHIFT], KEY_F, &mut t);
     env.pump();
