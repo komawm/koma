@@ -6,6 +6,17 @@ incubation versions; `v0.1.0` will be the first independently accepted product
 release. A `0.0.x` tag is a development prerelease and does not claim a working
 desktop, hardware support, or security guarantees.
 
+## [0.0.18] - 2026-12-22
+
+### Fixed
+
+- **Restore the full output size in fullscreen configures** (#159): v0.0.17 sent a 0x0
+  configure for fullscreen toplevels, so clients such as Firefox and mpv kept their previous
+  windowed size and only painted a corner of the output while the rest showed the desktop.
+  Fullscreen windows are configured to the full logical output size again (without border
+  inset); clients honouring fractional scale commit buffers at the physical output
+  resolution, keeping fullscreen video sharp.
+
 ## [0.0.17] - 2026-12-22
 
 ### Fixed
