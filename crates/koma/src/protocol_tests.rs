@@ -7473,7 +7473,7 @@ fn issue_118_fullscreen_window_is_configured_to_the_full_output_without_border_i
     );
     let border_inset = (border.width.max(0.0) * 2.0).round() as i32;
 
-    let _windowed = *env.client.toplevel_configures[&tl_id]
+    let windowed = *env.client.toplevel_configures[&tl_id]
         .last()
         .expect("windowed configure");
 
@@ -7511,8 +7511,9 @@ fn issue_118_fullscreen_window_is_configured_to_the_full_output_without_border_i
         .expect("fullscreen configure");
     assert_eq!(
         fullscreen,
-        (0, 0),
-        "a fullscreen window is configured with (0,0) to let it pick its size and avoid fractional scaling blur"
+        (viewport.width as i32, viewport.height as i32),
+        "a fullscreen window has no border, so it is configured to the full output \
+         (windowed configure was {windowed:?}, border inset {border_inset})"
     );
 
     // Leaving fullscreen restores the border-inset size.
@@ -7533,6 +7534,50 @@ fn issue_118_fullscreen_window_is_configured_to_the_full_output_without_border_i
         (rect.w as i32 - border_inset, rect.h as i32 - border_inset),
         "windowed configure subtracts the border inset again"
     );
+}
+
+#[test]
+fn fullscreen_configure_at_fractional_scale_covers_the_whole_output() {
+    use smithay::output::Scale;
+
+    // Regression: a fullscreen configure must carry the full logical output size. Sending a
+    // 0x0 size lets clients (Firefox, mpv, …) keep their previous windowed size, so the
+    // fullscreen window only paints a small corner of the output.
+    let mut env = ClientEnv::new();
+    let out = env._output.clone();
+    out.change_current_state(None, None, Some(Scale::Fractional(1.6)), None);
+    env.state.handle_output_resized(&out, 1200, 675, 1.6);
+    env.pump();
+
+    let (_surf, _xs, toplevel) = env.spawn_window("Player", "org.koma.player");
+    env.pump();
+    let tl_id = toplevel.id().protocol_id();
+    let win_id = env
+        .state
+        .mapped_windows
+        .iter()
+        .find(|m| m.app_id == "org.koma.player")
+        .expect("player mapped")
+        .win_id;
+
+    env.state.set_window_fullscreen(win_id, true, None);
+    env.pump();
+
+    let configure = *env.client.toplevel_configures[&tl_id]
+        .last()
+        .expect("fullscreen configure");
+    assert_eq!(
+        configure,
+        (1200, 675),
+        "a fullscreen configure must carry the full logical output size at a fractional scale"
+    );
+    assert_eq!(
+        *env.client.toplevel_bounds[&tl_id].last().unwrap(),
+        (1200, 675),
+        "fullscreen bounds match the full logical output"
+    );
+    let states = env.client.toplevel_states[&tl_id].last().unwrap();
+    assert!(states.contains(&(xdg_toplevel::State::Fullscreen as u32)));
 }
 
 #[test]
@@ -7926,7 +7971,7 @@ fn issue_123_scrolling_and_deck_layout_modes_and_chords_work_end_to_end() {
     let fs_cfg = *env.client.toplevel_configures[&tl2.id().protocol_id()]
         .last()
         .unwrap();
-    assert_eq!(fs_cfg, (0, 0));
+    assert_eq!(fs_cfg, (1920, 1080));
     press(&mut env.state, &[MOD, SHIFT], KEY_F, &mut t);
     env.pump();
     assert!(!env.state.workspaces[&ws_id].is_fullscreen(win2));
@@ -7964,7 +8009,7 @@ fn issue_123_scrolling_and_deck_layout_modes_and_chords_work_end_to_end() {
     };
     assert_eq!(
         *env.client.toplevel_configures[&active_tl].last().unwrap(),
-        (0, 0)
+        (1920, 1080)
     );
     press(&mut env.state, &[MOD, SHIFT], KEY_F, &mut t);
     env.pump();
@@ -9731,7 +9776,7 @@ fn issue_142_sole_csd_window_fullscreen_maximize_and_f11_settle_without_configur
     );
     assert_eq!(
         *env.client.toplevel_configures[&tl_id].last().unwrap(),
-        (0, 0)
+        expected_fs_bounds
     );
     assert_eq!(
         *env.client.toplevel_bounds[&tl_id].last().unwrap(),
@@ -9867,7 +9912,7 @@ fn issue_142_sole_csd_window_fullscreen_maximize_and_f11_settle_without_configur
     );
     assert_eq!(
         *env.client.toplevel_configures[&tl_id].last().unwrap(),
-        (0, 0)
+        expected_fs_bounds
     );
     surf.commit();
     env.pump();
@@ -9970,7 +10015,7 @@ fn issue_142_multi_window_and_unacked_geometry_configures_debounce_until_commit(
     assert!(env.state.is_window_fullscreen(win_ff));
     assert_eq!(
         *env.client.toplevel_configures[&ff_id].last().unwrap(),
-        (0, 0)
+        (1920, 1080)
     );
     surf_ff.commit();
     env.pump();

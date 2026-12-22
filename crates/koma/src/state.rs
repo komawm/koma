@@ -2891,17 +2891,14 @@ impl KomaState {
                 let is_tiled = !is_float && !is_fs && !is_max;
                 let dec_mode = mapped.decoration_mode;
                 // A fullscreen window is drawn without a border (`frame_composer`), so it must
-                // be configured to the full output rect; subtracting the border inset leaves a
-                // `2 * border.width` wallpaper strip on the right and bottom edges.
+                // be configured to the full output size: xdg-shell expects the compositor to
+                // tell a fullscreen toplevel the size it should occupy. Sending a 0x0 size here
+                // lets clients keep their previous windowed size instead of filling the output.
                 let inset = if is_fs { 0 } else { border_inset };
-                let target_size = if is_fs {
-                    None
-                } else {
-                    Some(Size::from((
-                        target_rect.w.saturating_sub(inset).max(48) as i32,
-                        target_rect.h.saturating_sub(inset).max(48) as i32,
-                    )))
-                };
+                let target_size = Some(Size::from((
+                    target_rect.w.saturating_sub(inset).max(48) as i32,
+                    target_rect.h.saturating_sub(inset).max(48) as i32,
+                )));
                 let target_bounds = toplevel_bounds_for_window(viewport, is_fs, border_inset);
                 if let Some(toplevel) = mapped.window.toplevel() {
                     let presentation_or_mode_changed = toplevel.with_pending_state(|st| {
