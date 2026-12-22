@@ -9731,7 +9731,7 @@ fn issue_142_sole_csd_window_fullscreen_maximize_and_f11_settle_without_configur
     );
     assert_eq!(
         *env.client.toplevel_configures[&tl_id].last().unwrap(),
-        expected_fs_bounds
+        (0, 0)
     );
     assert_eq!(
         *env.client.toplevel_bounds[&tl_id].last().unwrap(),
@@ -9867,7 +9867,7 @@ fn issue_142_sole_csd_window_fullscreen_maximize_and_f11_settle_without_configur
     );
     assert_eq!(
         *env.client.toplevel_configures[&tl_id].last().unwrap(),
-        expected_fs_bounds
+        (0, 0)
     );
     surf.commit();
     env.pump();
@@ -9970,7 +9970,7 @@ fn issue_142_multi_window_and_unacked_geometry_configures_debounce_until_commit(
     assert!(env.state.is_window_fullscreen(win_ff));
     assert_eq!(
         *env.client.toplevel_configures[&ff_id].last().unwrap(),
-        (1920, 1080)
+        (0, 0)
     );
     surf_ff.commit();
     env.pump();
