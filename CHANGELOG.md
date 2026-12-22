@@ -8,6 +8,15 @@ desktop, hardware support, or security guarantees.
 
 ## [0.0.17] - 2026-12-22
 
+### Fixed
+
+- **Ensure slurp/overlay layer remains visible above fullscreen windows** (#158).
+- **Send 0x0 size for tiled and fullscreen configures** to avoid scaling blur and initial sizing bugs (#157).
+- **Cancel active pointer-to-touch emulation** on physical touch slot collision to keep slots disjoint (#156).
+- **Carry the output to the activated window's workspace** ([KOM-0097], #153).
+- **Debounce geometry configures** and stop CSD/presentation configure loops (#142).
+- **Deliver predicted initial tile/scale/bounds and honor floating min_size** (#143).
+
 ## [0.0.16] - 2026-12-03
 
 ### Fixed
