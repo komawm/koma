@@ -5894,6 +5894,9 @@ impl KomaState {
         let slot = event.slot();
         if let Ok(id) = u32::try_from(i32::from(slot)) {
             self.active_physical_touch_slots.insert(id);
+            if self.active_touch_emulation.as_ref().is_some_and(|e| e.slot_id == id) {
+                self.cancel_touch_emulation("physical_touch_slot_collision");
+            }
         }
         touch.down(
             self,
