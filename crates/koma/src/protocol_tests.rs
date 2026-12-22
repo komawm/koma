@@ -270,6 +270,7 @@ struct ClientHarness {
     toplevel_bounds: BTreeMap<u32, Vec<(i32, i32)>>,
     /// `xdg_toplevel.configure` state arrays (decoded `u32` enum values) per toplevel protocol id.
     toplevel_states: BTreeMap<u32, Vec<Vec<u32>>>,
+    surface_entered_outputs: BTreeMap<u32, Vec<wl_output::WlOutput>>,
     toplevel_close_count: usize,
     decoration_modes: Vec<WEnum<zxdg_toplevel_decoration_v1::Mode>>,
     activation_tokens: Vec<String>,
@@ -1250,7 +1251,6 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for ClientHarne
 }
 
 delegate_noop!(ClientHarness: ignore wl_compositor::WlCompositor);
-delegate_noop!(ClientHarness: ignore wl_surface::WlSurface);
 delegate_noop!(ClientHarness: ignore wl_region::WlRegion);
 delegate_noop!(ClientHarness: ignore wl_shm::WlShm);
 delegate_noop!(ClientHarness: ignore wl_shm_pool::WlShmPool);
@@ -1425,6 +1425,25 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientHarness {
             wl_data_device::Event::Leave => state.data_device_leaves += 1,
             wl_data_device::Event::Drop => state.data_device_drops += 1,
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for ClientHarness {
+    fn event(
+        state: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::Enter { output } = event {
+            state
+                .surface_entered_outputs
+                .entry(surface.id().protocol_id())
+                .or_default()
+                .push(output);
         }
     }
 }
