@@ -2889,7 +2889,11 @@ impl KomaState {
                     let inner_h = target_rect.h.saturating_sub(inset).max(48) as i32;
                     if let Some(toplevel) = mapped.window.toplevel() {
                         toplevel.with_pending_state(|st| {
-                            st.size = Some(Size::from((inner_w, inner_h)));
+                            st.size = if is_fs {
+                                None
+                            } else {
+                                Some(Size::from((inner_w, inner_h)))
+                            };
                             for tiled_state in TILED_TOPLEVEL_STATES {
                                 if is_float || is_fs || is_max {
                                     st.states.unset(tiled_state);
