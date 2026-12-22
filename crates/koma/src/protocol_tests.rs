@@ -10274,6 +10274,8 @@ fn issue_143_qq_floating_meets_min_size_on_map_post_map_hints_and_float_toggle_w
         );
     }
     env.pump();
+    s_qq.commit();
+    env.pump();
     let widened_qq = env
         .state
         .mapped_windows
