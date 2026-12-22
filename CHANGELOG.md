@@ -6,6 +6,8 @@ incubation versions; `v0.1.0` will be the first independently accepted product
 release. A `0.0.x` tag is a development prerelease and does not claim a working
 desktop, hardware support, or security guarantees.
 
+## [0.0.17] - 2026-12-22
+
 ## [0.0.16] - 2026-12-03
 
 ### Fixed
