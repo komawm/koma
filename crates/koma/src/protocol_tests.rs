@@ -4007,7 +4007,7 @@ fn fullscreen_floating_scene_is_scoped_to_each_output_workspace() {
 }
 
 #[test]
-fn fullscreen_window_suppresses_top_and_overlay_layer_tiers_but_keeps_background() {
+fn fullscreen_window_suppresses_top_tier_but_keeps_overlay_and_background() {
     use smithay::desktop::layer_map_for_output;
     use smithay::wayland::shell::wlr_layer::Layer;
 
@@ -4084,9 +4084,10 @@ fn fullscreen_window_suppresses_top_and_overlay_layer_tiers_but_keeps_background
 
     // Fullscreen: the bar tier is skipped for this output, background tier survives.
     let tiers = env.state.output_layer_tiers(&ws_id);
-    assert!(
-        tiers.above_toplevels.is_empty(),
-        "Top/Overlay tiers must not composite over a fullscreen window"
+    assert_eq!(
+        tiers.above_toplevels,
+        [Layer::Overlay].as_slice(),
+        "Top tier must not composite over a fullscreen window, but Overlay must remain visible"
     );
     assert_eq!(
         tiers.below_toplevels,

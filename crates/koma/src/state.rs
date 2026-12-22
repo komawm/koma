@@ -4976,9 +4976,10 @@ impl KomaState {
     /// Layer-shell tiers composited for one workspace's output frame.
     ///
     /// Front-to-back assembly draws `above_toplevels` before the window scene and `below_toplevels`
-    /// after it. While a window on `ws_id` is `Fullscreen` the `Top`/`Overlay` tiers (status bars,
-    /// launchers) are suppressed for that output so the fullscreen window stays front-most; a
-    /// `Maximized` window keeps them, because it only fills the non-exclusive work area.
+    /// after it. While a window on `ws_id` is `Fullscreen` the `Top` tier (status bars,
+    /// launchers) is suppressed for that output so the fullscreen window stays front-most; the
+    /// `Overlay` tier (e.g. slurp, notifications) is kept. A
+    /// `Maximized` window keeps all tiers, because it only fills the non-exclusive work area.
     #[must_use]
     pub fn output_layer_tiers(&self, ws_id: &WorkspaceId) -> OutputLayerTiers {
         let fullscreen = self
@@ -4987,7 +4988,7 @@ impl KomaState {
             .is_some_and(|ws| ws.fullscreen_window().is_some());
         OutputLayerTiers {
             above_toplevels: if fullscreen {
-                &[]
+                &[Layer::Overlay]
             } else {
                 &FOREGROUND_LAYER_TIERS
             },
