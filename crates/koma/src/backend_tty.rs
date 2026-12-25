@@ -974,14 +974,16 @@ impl TtyBackendState {
             warn!("failed initializing dmabuf global after render node promotion: {err:#}");
         }
 
-        // A display-only primary must allocate scanout buffers from its own GBM device or an
-        // explicit render override (`komawm/koma#2`, Apple Silicon `apple-drm` + `asahi`).
-        let allocator_gbm = if render_node.is_some() || is_primary {
+        // Scanout buffers must come from the card that owns this output's render node: a buffer
+        // allocated on one card's GBM device but scanned out through another card's CRTC fails
+        // `DRM_IOCTL_MODE_ADDFB2` with `EINVAL` (seen on this hybrid laptop: HDMI-A-1 belongs to
+        // the NVIDIA card with render node `renderD129`, while the allocator it was handed came
+        // from the Intel card). `None` only happens on a display-only device, which cannot render
+        // at all and must allocate on its own GBM device.
+        let allocator_gbm = if allocator_card_node(render_node, is_primary, node) == node {
             gbm.clone()
         } else if let Some(explicit_gbm) = &self.explicit_render_gbm {
             explicit_gbm.clone()
-        } else if let Some(primary_dev) = self.devices.get(&self.primary_node) {
-            primary_dev.gbm.clone()
         } else {
             gbm.clone()
         };
@@ -1228,15 +1230,19 @@ impl TtyBackendState {
             .map(|c| c.safe_area)
             .unwrap_or_default();
 
+        let (is_display_only, is_software) = self.devices.get(&node).map_or((false, false), |d| {
+            (d.render_node.is_none(), d.software_rendering)
+        });
+        // Every consumer of the output's buffers (allocator, framebuffer exporter, dmabuf
+        // feedback, renderer) must agree on one render node. A device without a dedicated render
+        // node is display-only: its own card node is the only sensible target, and using the
+        // global `primary_render_node` here would pair one card's BO with another card's CRTC,
+        // which the kernel rejects (`EINVAL` from `DRM_IOCTL_MODE_ADDFB2`).
         let target_render_node = self
             .devices
             .get(&node)
             .and_then(|d| d.render_node)
-            .unwrap_or(self.primary_render_node);
-
-        let (is_display_only, is_software) = self.devices.get(&node).map_or((false, false), |d| {
-            (d.render_node.is_none(), d.software_rendering)
-        });
+            .unwrap_or(node);
 
         let (raw_render_formats, render_formats): (FormatSet, FormatSet) = {
             let renderer = self.gpu_manager.single_renderer(&target_render_node)?;
@@ -1304,7 +1310,7 @@ impl TtyBackendState {
                 .iter()
                 .copied();
             let exporter =
-                GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into());
+                GbmFramebufferExporter::new(device.gbm.clone(), Some(target_render_node).into());
             match DrmCompositor::new(
                 OutputModeSource::Auto(output.downgrade()),
                 drm_surface,
@@ -1336,7 +1342,10 @@ impl TtyBackendState {
                         retry_surface,
                         None,
                         device.allocator.clone(),
-                        GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
+                        GbmFramebufferExporter::new(
+                            device.gbm.clone(),
+                            Some(target_render_node).into(),
+                        ),
                         SUPPORTED_COLOR_FORMATS_8BIT.iter().copied(),
                         invalid_mod_formats,
                         device.drm.cursor_size(),
@@ -1359,7 +1368,7 @@ impl TtyBackendState {
                     self.primary_render_node,
                     target_render_node,
                     is_display_only,
-                    node,
+                    target_render_node,
                 ) {
                     Ok(feedback) => Some(feedback),
                     Err(err) => {
@@ -1664,6 +1673,18 @@ fn try_register_egl_render_node(
         );
     }
     Ok(render_node)
+}
+
+/// Which DRM card a device's scanout buffers must be allocated on.
+///
+/// A card that has an EGL render node (`render_node == Some`) renders and allocates on itself.
+/// A display-only card (`render_node == None`, e.g. Apple Silicon `apple-drm`, or this hybrid
+/// laptop's dGPU before its EGL node registers) can only allocate on its own GBM device, because
+/// the kernel rejects a buffer from another card's GBM device with `EINVAL` when it is added as
+/// a framebuffer on this card's CRTC (`DRM_IOCTL_MODE_ADDFB2`). This is why a hot-plugged
+/// monitor on the NVIDIA card failed to configure while the Intel card drove the session.
+fn allocator_card_node<N: Copy>(render_node: Option<N>, _is_primary: bool, card_node: N) -> N {
+    render_node.unwrap_or(card_node)
 }
 
 /// Filters EGL `dmabuf_render_formats()` for a DRM connector's scanout compositor.
@@ -2543,7 +2564,7 @@ fn render_single_drm_surface(
         return None;
     }
     let frame_start = std::time::Instant::now();
-    let target_render_node = device.render_node.unwrap_or(tty.primary_render_node);
+    let target_render_node = device.render_node.unwrap_or(node);
     let surface = device.surfaces.get_mut(&crtc)?;
     let out_name = surface.output.name();
     if state.output_power_state.is_output_off(&out_name) || !state.is_output_enabled(&out_name) {
@@ -3381,6 +3402,29 @@ mod tests {
         let other = reg.register_card(DGPU_CARD, Some(DGPU_RENDER), None);
         assert_eq!(other.target_render_node, DGPU_RENDER);
         assert_eq!(reg.unregister_card(DGPU_CARD), Some(DGPU_RENDER));
+    }
+
+    /// A device's scanout buffers must be allocated on the card that renders it. The old
+    /// `render_node.is_some() || is_primary` branch handed one card's GBM allocator to the
+    /// other card's CRTC (`EINVAL` from `DRM_IOCTL_MODE_ADDFB2`), which is exactly how a
+    /// hot-plugged HDMI monitor on the NVIDIA card ended up configured but disabled.
+    #[test]
+    fn allocator_matches_the_cards_own_render_node() {
+        // A card that owns a render node always allocates through its own GBM device.
+        let own = (Some(7_u32), false);
+        assert_eq!(allocator_card_node(own.0, own.1, 7), 7);
+        // A display-only primary has no render node; its own card device is all that exists.
+        let display_only_primary = (None, true);
+        assert_eq!(
+            allocator_card_node(display_only_primary.0, display_only_primary.1, 9),
+            9
+        );
+        // A display-only secondary (Apple Silicon companion) must also stay on itself.
+        let display_only_secondary = (None, false);
+        assert_eq!(
+            allocator_card_node(display_only_secondary.0, display_only_secondary.1, 9),
+            9
+        );
     }
 
     #[test]
