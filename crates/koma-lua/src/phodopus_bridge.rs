@@ -1895,11 +1895,20 @@ fn build_act_namespace<'gc>(
         ctx,
         "move_to_monitor",
         Callback::from_fn(&ctx, |ctx, _, mut stack| {
-            let mon: std::string::String = stack.consume(ctx)?;
-            stack.replace(
-                ctx,
-                UserData::new_static(&ctx, ActionDescriptor::WindowMoveToMonitor(mon)),
-            );
+            let (mon, opts): (std::string::String, Option<Table>) = stack.consume(ctx)?;
+            let follow = match opts {
+                Some(t) => match t.get_value(ctx, "follow") {
+                    Value::Nil => true,
+                    v => phodopus::FromValue::from_value(ctx, v)?,
+                },
+                None => true,
+            };
+            let action = if follow {
+                ActionDescriptor::WindowMoveToMonitor(mon)
+            } else {
+                ActionDescriptor::WindowMoveToMonitorSilent(mon)
+            };
+            stack.replace(ctx, UserData::new_static(&ctx, action));
             Ok(CallbackReturn::Return)
         }),
     );
@@ -1907,11 +1916,20 @@ fn build_act_namespace<'gc>(
         ctx,
         "move_to_monitor_direction",
         Callback::from_fn(&ctx, |ctx, _, mut stack| {
-            let dir: std::string::String = stack.consume(ctx)?;
-            stack.replace(
-                ctx,
-                UserData::new_static(&ctx, ActionDescriptor::WindowMoveToMonitorDirection(dir)),
-            );
+            let (dir, opts): (std::string::String, Option<Table>) = stack.consume(ctx)?;
+            let follow = match opts {
+                Some(t) => match t.get_value(ctx, "follow") {
+                    Value::Nil => true,
+                    v => phodopus::FromValue::from_value(ctx, v)?,
+                },
+                None => true,
+            };
+            let action = if follow {
+                ActionDescriptor::WindowMoveToMonitorDirection(dir)
+            } else {
+                ActionDescriptor::WindowMoveToMonitorSilentDirection(dir)
+            };
+            stack.replace(ctx, UserData::new_static(&ctx, action));
             Ok(CallbackReturn::Return)
         }),
     );
@@ -1970,6 +1988,22 @@ fn build_act_namespace<'gc>(
             unit_act(ctx, ActionDescriptor::MonitorFocusDirection(dir.to_owned())),
         );
     }
+    mon_ns.set_field(
+        ctx,
+        "swap_workspaces",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let (monitor, other): (std::string::String, Option<std::string::String>) =
+                stack.consume(ctx)?;
+            stack.replace(
+                ctx,
+                UserData::new_static(
+                    &ctx,
+                    ActionDescriptor::MonitorSwapWorkspaces { monitor, other },
+                ),
+            );
+            Ok(CallbackReturn::Return)
+        }),
+    );
     act.set_field(ctx, "monitor", mon_ns);
 
     // koma.act.focus.*
@@ -2098,6 +2132,61 @@ fn build_act_namespace<'gc>(
             Ok(CallbackReturn::Return)
         }),
     );
+    ws_ns.set_field(
+        ctx,
+        "focus_on_current_monitor",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let ws: std::string::String = stack.consume(ctx)?;
+            stack.replace(
+                ctx,
+                UserData::new_static(&ctx, ActionDescriptor::WorkspaceFocusOnCurrentMonitor(ws)),
+            );
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    ws_ns.set_field(
+        ctx,
+        "move_to_monitor",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let (monitor, workspace): (std::string::String, Option<std::string::String>) =
+                stack.consume(ctx)?;
+            stack.replace(
+                ctx,
+                UserData::new_static(
+                    &ctx,
+                    ActionDescriptor::WorkspaceMoveToMonitor { workspace, monitor },
+                ),
+            );
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    ws_ns.set_field(
+        ctx,
+        "move_to_monitor_direction",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let dir: std::string::String = stack.consume(ctx)?;
+            stack.replace(
+                ctx,
+                UserData::new_static(&ctx, ActionDescriptor::WorkspaceMoveToMonitorDirection(dir)),
+            );
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    for (field, dir) in [
+        ("move_to_monitor_left", "left"),
+        ("move_to_monitor_right", "right"),
+        ("move_to_monitor_up", "up"),
+        ("move_to_monitor_down", "down"),
+    ] {
+        ws_ns.set_field(
+            ctx,
+            field,
+            unit_act(
+                ctx,
+                ActionDescriptor::WorkspaceMoveToMonitorDirection(dir.to_owned()),
+            ),
+        );
+    }
     ws_ns.set_field(
         ctx,
         "focus_next",
@@ -3579,9 +3668,13 @@ mod tests {
             ],
             outputs: vec![LuaOutputInfo {
                 name: "DP-1".to_owned(),
+                x: 0,
+                y: 0,
                 width: 3440,
                 height: 1440,
                 scale: 1.0,
+                transform: "normal".to_owned(),
+                enabled: true,
                 refresh_mhz: 165_000,
                 active_workspace: "1".to_owned(),
                 focused: true,
@@ -3591,6 +3684,8 @@ mod tests {
                 name: "1".to_owned(),
                 layout: "dwindle".to_owned(),
                 presentation: "headed".to_owned(),
+                bound_output: Some("DP-1".to_owned()),
+                displayed_on: Some("DP-1".to_owned()),
                 focused_window_id: Some(42),
                 window_count: 2,
                 active: true,
