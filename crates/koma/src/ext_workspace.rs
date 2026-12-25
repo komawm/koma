@@ -98,8 +98,8 @@ struct SentWorkspaceProperties {
 struct WorkspaceRecord {
     handle: ExtWorkspaceHandleV1,
     sent: Option<SentWorkspaceProperties>,
-    /// Set while the handle still has to be associated with the group via `workspace_enter`.
-    pending_enter: bool,
+    /// Output group name this workspace handle is currently entered into, if any.
+    group_output: Option<String>,
 }
 
 #[derive(Debug)]
@@ -117,7 +117,8 @@ struct GroupRecord {
 #[derive(Debug)]
 struct ManagerRecord {
     manager: ExtWorkspaceManagerV1,
-    group: Option<GroupRecord>,
+    /// One `ext_workspace_group_handle_v1` per live output name.
+    groups: HashMap<String, GroupRecord>,
     workspaces: HashMap<WorkspaceId, WorkspaceRecord>,
     /// Last `activate` requested since this manager's previous `commit`, applied on commit.
     ///
@@ -202,6 +203,41 @@ struct WorkspaceSnapshot {
     name: String,
     coordinates: Vec<u32>,
     state: WorkspaceStateBit,
+    /// Live output name whose `ext_workspace_group_handle_v1` should contain this workspace.
+    group_output: Option<String>,
+}
+
+/// Resolves which live output group owns `ws_id`.
+///
+/// Priority: (1) output currently displaying `ws_id`, (2) live `bound_output`, (3) live
+/// `presentation` output, (4) focused/first live output fallback so unplugged monitors'
+/// workspaces remain reachable.
+fn resolve_workspace_group_output(
+    state: &KomaState,
+    ws_id: &WorkspaceId,
+    live_outputs: &[Output],
+    fallback_output: Option<&str>,
+) -> Option<String> {
+    if let Some((out_name, _)) = state.output_workspaces.iter().find(|(name, assigned)| {
+        *assigned == ws_id && live_outputs.iter().any(|o| o.name() == **name)
+    }) {
+        return Some(out_name.clone());
+    }
+    if let Some(ws) = state.workspaces.get(ws_id)
+        && !ws.is_special
+    {
+        if let Some(ref bound) = ws.bound_output
+            && live_outputs.iter().any(|o| o.name() == bound.as_str())
+        {
+            return Some(bound.as_str().to_owned());
+        }
+        if let PresentationTarget::Physical(ref out_id) = ws.presentation
+            && live_outputs.iter().any(|o| o.name() == out_id.as_str())
+        {
+            return Some(out_id.as_str().to_owned());
+        }
+    }
+    fallback_output.map(str::to_owned)
 }
 
 /// Workspaces in strip order: numeric names first (by value), then the remaining names.
@@ -211,6 +247,13 @@ fn ordered_workspace_ids(state: &KomaState) -> Vec<WorkspaceId> {
 }
 
 fn capture_snapshot(state: &KomaState) -> Vec<WorkspaceSnapshot> {
+    let live_outputs = state.all_outputs();
+    let fallback_output = state
+        .focused_output_name
+        .as_deref()
+        .filter(|name| live_outputs.iter().any(|o| o.name() == *name))
+        .map(str::to_owned)
+        .or_else(|| live_outputs.first().map(Output::name));
     let visible_special = state.active_special_ws_id.as_ref();
     ordered_workspace_ids(state)
         .into_iter()
@@ -226,11 +269,18 @@ fn capture_snapshot(state: &KomaState) -> Vec<WorkspaceSnapshot> {
             let headless = state.offscreen_surfaces.contains_key(&ws_id)
                 || matches!(ws.presentation, PresentationTarget::Offscreen { .. });
             let occupied = workspace_is_occupied(state, &ws_id);
+            let group_output = resolve_workspace_group_output(
+                state,
+                &ws_id,
+                &live_outputs,
+                fallback_output.as_deref(),
+            );
             Some(WorkspaceSnapshot {
                 ws_id,
                 name: ws.name.clone(),
                 coordinates: vec![u32::try_from(index).unwrap_or(u32::MAX)],
                 state: workspace_state_bits(displayed, headless, occupied, ws.persistent),
+                group_output,
             })
         })
         .collect()
@@ -264,31 +314,37 @@ pub fn sync_ext_workspaces(state: &mut KomaState) {
         };
         let version = record.manager.version().min(EXT_WORKSPACE_MANAGER_VERSION);
 
-        if record.group.is_none() {
-            let Ok(group) = client.create_resource::<ExtWorkspaceGroupHandleV1, _, KomaState>(
-                &state.display_handle,
-                version,
-                ExtWorkspaceGroupUserData,
-            ) else {
-                continue;
-            };
-            record.manager.workspace_group(&group);
-            record.group = Some(GroupRecord {
-                handle: group,
-                capabilities_sent: false,
-                outputs: HashMap::new(),
-            });
-        }
-
-        if let Some(group) = record.group.as_mut() {
-            if !group.capabilities_sent {
-                group.handle.capabilities(GroupCapabilities::empty());
-                group.capabilities_sent = true;
+        // Create one group per live output and keep each group's `wl_output` bindings in sync.
+        for output in &outputs {
+            let out_name = output.name();
+            if !record.groups.contains_key(&out_name) {
+                let Ok(group) = client.create_resource::<ExtWorkspaceGroupHandleV1, _, KomaState>(
+                    &state.display_handle,
+                    version,
+                    ExtWorkspaceGroupUserData,
+                ) else {
+                    continue;
+                };
+                record.manager.workspace_group(&group);
+                record.groups.insert(
+                    out_name.clone(),
+                    GroupRecord {
+                        handle: group,
+                        capabilities_sent: false,
+                        outputs: HashMap::new(),
+                    },
+                );
             }
-            sync_group_outputs(group, &client, &outputs);
+            if let Some(group) = record.groups.get_mut(&out_name) {
+                if !group.capabilities_sent {
+                    group.handle.capabilities(GroupCapabilities::empty());
+                    group.capabilities_sent = true;
+                }
+                sync_group_outputs(group, &client, std::slice::from_ref(output));
+            }
         }
 
-        // Handles for workspaces that no longer exist must be removed before the group shrinks.
+        // Handles for workspaces that no longer exist must leave their group before removal.
         let live: Vec<WorkspaceId> = snapshot.iter().map(|entry| entry.ws_id.clone()).collect();
         let dead: Vec<WorkspaceId> = record
             .workspaces
@@ -300,14 +356,16 @@ pub fn sync_ext_workspaces(state: &mut KomaState) {
             if let Some(ws_record) = record.workspaces.remove(&ws_id)
                 && ws_record.handle.is_alive()
             {
-                if let Some(group) = record.group.as_ref() {
+                if let Some(ref prev_out) = ws_record.group_output
+                    && let Some(group) = record.groups.get(prev_out)
+                {
                     group.handle.workspace_leave(&ws_record.handle);
                 }
                 ws_record.handle.removed();
             }
         }
 
-        // Create new handles, then emit only the properties that changed.
+        // Create new handles, emit property deltas, and move workspaces between output groups.
         for entry in &snapshot {
             if !record.workspaces.contains_key(&entry.ws_id) {
                 let Ok(handle) = client.create_resource::<ExtWorkspaceHandleV1, _, KomaState>(
@@ -328,7 +386,7 @@ pub fn sync_ext_workspaces(state: &mut KomaState) {
                     WorkspaceRecord {
                         handle,
                         sent: None,
-                        pending_enter: true,
+                        group_output: None,
                     },
                 );
             }
@@ -372,11 +430,34 @@ pub fn sync_ext_workspaces(state: &mut KomaState) {
                 });
             }
 
-            if ws_record.pending_enter {
-                if let Some(group) = record.group.as_ref() {
-                    group.handle.workspace_enter(&ws_record.handle);
+            if ws_record.group_output != entry.group_output {
+                if let Some(ref prev_out) = ws_record.group_output
+                    && let Some(prev_group) = record.groups.get(prev_out)
+                {
+                    prev_group.handle.workspace_leave(&ws_record.handle);
                 }
-                ws_record.pending_enter = false;
+                if let Some(ref next_out) = entry.group_output
+                    && let Some(next_group) = record.groups.get(next_out)
+                {
+                    next_group.handle.workspace_enter(&ws_record.handle);
+                }
+                ws_record.group_output.clone_from(&entry.group_output);
+            }
+        }
+
+        // Remove groups for outputs that were hot-unplugged after emitting `output_leave` for
+        // their retained `wl_output` bindings.
+        let live_output_names: Vec<String> = outputs.iter().map(Output::name).collect();
+        let stale_outputs: Vec<String> = record
+            .groups
+            .keys()
+            .filter(|name| !live_output_names.contains(name))
+            .cloned()
+            .collect();
+        for out_name in stale_outputs {
+            if let Some(mut group) = record.groups.remove(&out_name) {
+                sync_group_outputs(&mut group, &client, &[]);
+                group.handle.removed();
             }
         }
 
@@ -438,7 +519,7 @@ impl GlobalDispatch2<ExtWorkspaceManagerV1, KomaState> for ExtWorkspaceGlobalDat
         let manager = data_init.init(resource, ExtWorkspaceManagerUserData);
         state.ext_workspace_state.managers.push(ManagerRecord {
             manager,
-            group: None,
+            groups: HashMap::new(),
             workspaces: HashMap::new(),
             pending_activation: None,
         });
