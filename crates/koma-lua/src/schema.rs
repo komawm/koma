@@ -93,6 +93,18 @@ pub enum ActionDescriptor {
     /// Toggles the compositor-rendered keybind overview overlay.
     OverlayKeybindsToggle,
     WorkspaceFocus(String),
+    /// Pulls `workspace` onto the currently focused output (swapping if it is already visible on
+    /// another output), matching `Hyprland` `focusworkspaceoncurrentmonitor`.
+    WorkspaceFocusOnCurrentMonitor(String),
+    /// Moves `workspace` (or the active workspace when `workspace` is `None`) to `monitor`,
+    /// swapping active workspaces when both outputs are displaying one (`Hyprland`
+    /// `moveworkspacetomonitor` / `movecurrentworkspacetomonitor`).
+    WorkspaceMoveToMonitor {
+        workspace: Option<String>,
+        monitor: String,
+    },
+    /// Moves the active workspace to the neighboring monitor in the given cardinal direction.
+    WorkspaceMoveToMonitorDirection(String),
     WorkspaceFocusNext,
     WorkspaceFocusPrev,
     WorkspacePeek(String),
@@ -103,8 +115,18 @@ pub enum ActionDescriptor {
     WindowFocus(u64),
     MonitorFocus(String),
     MonitorFocusDirection(String),
+    /// Swaps the active workspaces displayed on two monitors (`Hyprland` `swapactiveworkspaces`).
+    /// When `other` is omitted, swaps with the currently focused monitor.
+    MonitorSwapWorkspaces {
+        monitor: String,
+        other: Option<String>,
+    },
     WindowMoveToMonitor(String),
     WindowMoveToMonitorDirection(String),
+    /// Moves the active window to `monitor` without switching focus (`follow = false`).
+    WindowMoveToMonitorSilent(String),
+    /// Moves the active window to the neighboring monitor without switching focus.
+    WindowMoveToMonitorSilentDirection(String),
     ModeEnter(String),
     ModeExit,
     ReloadConfig,
@@ -1115,9 +1137,13 @@ pub struct LuaWindowInfo {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LuaOutputInfo {
     pub name: String,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
     pub scale: f64,
+    pub transform: String,
+    pub enabled: bool,
     pub refresh_mhz: u32,
     pub active_workspace: String,
     pub focused: bool,
@@ -1130,6 +1156,8 @@ pub struct LuaWorkspaceInfo {
     pub name: String,
     pub layout: String,
     pub presentation: String,
+    pub bound_output: Option<String>,
+    pub displayed_on: Option<String>,
     pub focused_window_id: Option<u64>,
     pub window_count: usize,
     pub active: bool,

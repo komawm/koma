@@ -1781,16 +1781,51 @@ impl KomaState {
             let Some(ws) = self.workspaces.get(id) else {
                 return false;
             };
-            !ws.is_special
-                && matches!(
+            let matches_output = ws.bound_output.as_ref().map(OutputId::as_str) == Some(out_name)
+                || matches!(
                     &ws.presentation,
                     PresentationTarget::Physical(out_id) if out_id.as_str() == out_name
-                )
+                );
+            !ws.is_special
+                && matches_output
                 && !self
                     .output_workspaces
                     .values()
                     .any(|assigned| assigned == id)
         })
+    }
+
+    /// Returns the live `Output` matching `output_name` if connected and enabled.
+    #[must_use]
+    pub fn available_output(&self, output_name: &str) -> Option<Output> {
+        if self
+            .output_layout
+            .entry(output_name)
+            .is_some_and(|e| !e.enabled)
+        {
+            return None;
+        }
+        self.all_outputs()
+            .into_iter()
+            .find(|o| o.name() == output_name)
+    }
+
+    /// Resolves the target output for displaying an off-screen workspace: honors `bound_output`
+    /// when that monitor is connected and enabled (Hyprland `workspace = N, monitor:X` behavior),
+    /// otherwise falls back to the currently focused output so unplugged monitors' workspaces
+    /// remain accessible.
+    #[must_use]
+    fn preferred_or_focused_output(&self, ws_id: &WorkspaceId) -> Option<Output> {
+        if let Some(bound) = self
+            .workspaces
+            .get(ws_id)
+            .and_then(|ws| ws.bound_output.as_ref())
+            .filter(|o| o.as_str() != "primary")
+            && let Some(out) = self.available_output(bound.as_str())
+        {
+            return Some(out);
+        }
+        self.focused_output()
     }
 
     /// Workspaces in canonical order: numeric names first (by value), then the rest by name.
@@ -1985,7 +2020,12 @@ impl KomaState {
             None
         };
         if let Some(ref ws_id) = assigned_ws {
-            if self.focused_output_name.is_none() {
+            let wants_startup_focus = !was_registered
+                && self.lua_sandbox.config_snapshot().monitors.iter().any(|m| {
+                    m.output.as_ref().map(OutputId::as_str) == Some(out_name.as_str())
+                        && m.focus_at_startup
+                });
+            if self.focused_output_name.is_none() || wants_startup_focus {
                 self.focused_output_name = Some(out_name.clone());
                 self.active_ws_id = ws_id.clone();
             }
@@ -2229,11 +2269,12 @@ impl KomaState {
         let prev_ws_id = self.active_ws_id.clone();
         self.active_ws_id = ws_id.clone();
         let mut switched_out: Option<String> = None;
-        if let Some(focused_out) = self.focused_output() {
-            let out_name = focused_out.name();
+        if let Some(target_out) = self.preferred_or_focused_output(ws_id) {
+            let out_name = target_out.name();
+            self.focused_output_name = Some(out_name.clone());
             self.output_workspaces
                 .insert(out_name.clone(), ws_id.clone());
-            let vp = self.viewport_for_output(&focused_out);
+            let vp = self.viewport_for_output(&target_out);
             let now_ms = self.elapsed_ms();
             if let Some(ws) = self.workspaces.get_mut(ws_id) {
                 ws.presentation = PresentationTarget::Physical(OutputId::new(&out_name));
@@ -2264,14 +2305,207 @@ impl KomaState {
         true
     }
 
-    /// Moves the active window of `src_ws_id` into `dst_ws_id` and follows it, like
-    /// `Hyprland` `movetoworkspace`.
-    pub fn move_active_window_between_workspaces(
-        &mut self,
-        src_ws_id: &WorkspaceId,
-        dst_ws_id: &WorkspaceId,
-    ) -> bool {
-        self.move_active_window_between_workspaces_with_follow(src_ws_id, dst_ws_id, true)
+    /// Pulls `ws_id` onto the currently focused output (`Hyprland` `focusworkspaceoncurrentmonitor`).
+    ///
+    /// If `ws_id` is currently displayed on another output, the two outputs swap their active
+    /// workspaces so neither monitor becomes blank. Preserves `ws.bound_output`.
+    pub fn focus_workspace_on_current_output(&mut self, ws_id: &WorkspaceId) -> bool {
+        let Some(is_special) = self.workspaces.get(ws_id).map(|ws| ws.is_special) else {
+            return false;
+        };
+        if is_special {
+            return self.focus_workspace(ws_id);
+        }
+        let Some(focused_out) = self.focused_output() else {
+            return self.focus_workspace(ws_id);
+        };
+        let cur_out_name = focused_out.name();
+        if let Some(hosting_out) = self
+            .output_workspaces
+            .iter()
+            .find(|(_, id)| *id == ws_id)
+            .map(|(name, _)| name.clone())
+        {
+            if hosting_out == cur_out_name {
+                return self.focus_output(&cur_out_name);
+            }
+            return self.swap_active_workspaces(&cur_out_name, &hosting_out);
+        }
+
+        let prev_effective = self.effective_interactive_ws_id();
+        self.cancel_keybind_repeat_for_external_change("workspace_change");
+        self.break_active_pointer_constraints();
+        self.dismiss_special_overlay();
+        let prev_ws_id = self.active_ws_id.clone();
+        self.active_ws_id = ws_id.clone();
+        self.output_workspaces
+            .insert(cur_out_name.clone(), ws_id.clone());
+        let vp = self.viewport_for_output(&focused_out);
+        let now_ms = self.elapsed_ms();
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.presentation = PresentationTarget::Physical(OutputId::new(&cur_out_name));
+            if ws.viewport != vp {
+                ws.viewport = vp;
+                ws.recalculate(now_ms);
+            }
+        }
+        self.sync_workspace_geometries(ws_id);
+        self.sync_window_output_membership(ws_id);
+        self.focus_active_deck_window();
+        self.trigger_workspace_transition(&cur_out_name, &prev_ws_id, ws_id, 0);
+        self.reconcile_idle_inhibitors();
+        self.sync_foreign_toplevels();
+        self.queue_redraw();
+        sync_ext_workspaces(self);
+        if self.effective_interactive_ws_id() != prev_effective {
+            self.emit_workspace_activated(ws_id, Some(&cur_out_name), "physical");
+        }
+        true
+    }
+
+    /// Swaps the active workspaces displayed on `out_a` and `out_b` (`Hyprland`
+    /// `swapactiveworkspaces`). Keeps focus on the currently focused output (or `out_a` if
+    /// neither was focused) and leaves each workspace's `bound_output` unchanged.
+    pub fn swap_active_workspaces(&mut self, out_a: &str, out_b: &str) -> bool {
+        if out_a == out_b {
+            return false;
+        }
+        let Some(output_a) = self.available_output(out_a) else {
+            return false;
+        };
+        let Some(output_b) = self.available_output(out_b) else {
+            return false;
+        };
+        let ws_a = self.ensure_initial_workspace_for_output(&output_a);
+        let ws_b = self.ensure_initial_workspace_for_output(&output_b);
+        if ws_a == ws_b {
+            return false;
+        }
+        let prev_effective = self.effective_interactive_ws_id();
+        self.cancel_keybind_repeat_for_external_change("workspace_change");
+        self.break_active_pointer_constraints();
+        self.dismiss_special_overlay();
+
+        self.output_workspaces
+            .insert(out_a.to_owned(), ws_b.clone());
+        self.output_workspaces
+            .insert(out_b.to_owned(), ws_a.clone());
+
+        let now_ms = self.elapsed_ms();
+        let vp_a = self.viewport_for_output(&output_a);
+        let vp_b = self.viewport_for_output(&output_b);
+        if let Some(ws) = self.workspaces.get_mut(&ws_b) {
+            ws.presentation = PresentationTarget::Physical(OutputId::new(out_a));
+            if ws.viewport != vp_a {
+                ws.viewport = vp_a;
+                ws.recalculate(now_ms);
+            }
+        }
+        if let Some(ws) = self.workspaces.get_mut(&ws_a) {
+            ws.presentation = PresentationTarget::Physical(OutputId::new(out_b));
+            if ws.viewport != vp_b {
+                ws.viewport = vp_b;
+                ws.recalculate(now_ms);
+            }
+        }
+        self.sync_workspace_geometries(&ws_a);
+        self.sync_workspace_geometries(&ws_b);
+        self.sync_window_output_membership(&ws_a);
+        self.sync_window_output_membership(&ws_b);
+
+        if let Some(focused_name) = self.focused_output_name.clone() {
+            if focused_name == out_a {
+                self.active_ws_id = ws_b.clone();
+            } else if focused_name == out_b {
+                self.active_ws_id = ws_a.clone();
+            }
+        } else {
+            self.focused_output_name = Some(out_a.to_owned());
+            self.active_ws_id = ws_b.clone();
+        }
+        self.focus_active_deck_window();
+        self.reconcile_idle_inhibitors();
+        self.sync_foreign_toplevels();
+        self.queue_redraw();
+        sync_ext_workspaces(self);
+        if self.effective_interactive_ws_id() != prev_effective {
+            let active_ws = self.active_ws_id.clone();
+            let active_out = self.focused_output_name.clone();
+            self.emit_workspace_activated(&active_ws, active_out.as_deref(), "physical");
+        }
+        true
+    }
+
+    /// Moves `ws_id` to `target_name` and updates its `bound_output` so it stays on that monitor
+    /// across subsequent switches (`Hyprland` `moveworkspacetomonitor`).
+    ///
+    /// If `ws_id` is currently active on another output, the two outputs swap their active
+    /// workspaces so neither monitor goes blank, then focus moves to `target_name`.
+    pub fn move_workspace_to_output(&mut self, ws_id: &WorkspaceId, target_name: &str) -> bool {
+        let Some(ws_is_valid) = self
+            .workspaces
+            .get(ws_id)
+            .map(|ws| !ws.is_special && matches!(ws.presentation, PresentationTarget::Physical(_)))
+        else {
+            return false;
+        };
+        if !ws_is_valid {
+            return false;
+        }
+        let Some(target_out) = self.available_output(target_name) else {
+            return false;
+        };
+        let hosting_out = self
+            .output_workspaces
+            .iter()
+            .find(|(_, id)| *id == ws_id)
+            .map(|(name, _)| name.clone());
+
+        if let Some(ref src_out) = hosting_out {
+            if src_out == target_name {
+                if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                    ws.bound_output = Some(OutputId::new(target_name));
+                }
+                return self.focus_output(target_name);
+            }
+            if !self.swap_active_workspaces(src_out, target_name) {
+                return false;
+            }
+            if let Some(ws) = self.workspaces.get_mut(ws_id) {
+                ws.bound_output = Some(OutputId::new(target_name));
+            }
+            return self.focus_output(target_name);
+        }
+
+        let prev_effective = self.effective_interactive_ws_id();
+        self.cancel_keybind_repeat_for_external_change("workspace_change");
+        self.break_active_pointer_constraints();
+        self.dismiss_special_overlay();
+        self.focused_output_name = Some(target_name.to_owned());
+        self.active_ws_id = ws_id.clone();
+        self.output_workspaces
+            .insert(target_name.to_owned(), ws_id.clone());
+        let vp = self.viewport_for_output(&target_out);
+        let now_ms = self.elapsed_ms();
+        if let Some(ws) = self.workspaces.get_mut(ws_id) {
+            ws.bound_output = Some(OutputId::new(target_name));
+            ws.presentation = PresentationTarget::Physical(OutputId::new(target_name));
+            if ws.viewport != vp {
+                ws.viewport = vp;
+                ws.recalculate(now_ms);
+            }
+        }
+        self.sync_workspace_geometries(ws_id);
+        self.sync_window_output_membership(ws_id);
+        self.focus_active_deck_window();
+        self.reconcile_idle_inhibitors();
+        self.sync_foreign_toplevels();
+        self.queue_redraw();
+        sync_ext_workspaces(self);
+        if self.effective_interactive_ws_id() != prev_effective {
+            self.emit_workspace_activated(ws_id, Some(target_name), "physical");
+        }
+        true
     }
 
     /// Moves the active window of `src_ws_id` into `dst_ws_id`.
@@ -2347,29 +2581,28 @@ impl KomaState {
     }
 
     pub fn move_active_window_to_output(&mut self, target_name: &str) -> bool {
-        let Some(target_out) = self
-            .all_outputs()
-            .into_iter()
-            .find(|o| o.name() == target_name)
-        else {
+        self.move_active_window_to_output_with_follow(target_name, true)
+    }
+
+    /// Moves the active window to `target_name`'s displayed workspace.
+    ///
+    /// With `follow = true`, focus follows the window to `target_name` (via a single
+    /// `focus_workspace` -> `focus_output` transition); with `follow = false`, focus stays on
+    /// the current monitor and workspace.
+    pub fn move_active_window_to_output_with_follow(
+        &mut self,
+        target_name: &str,
+        follow: bool,
+    ) -> bool {
+        let Some(target_out) = self.available_output(target_name) else {
             return false;
         };
-        if self
-            .output_layout
-            .entry(target_name)
-            .is_some_and(|e| !e.enabled)
-        {
-            return false;
-        }
         let src_ws_id = self.effective_interactive_ws_id();
         let dst_ws_id = self.ensure_initial_workspace_for_output(&target_out);
         if src_ws_id == dst_ws_id {
             return false;
         }
-        if !self.move_active_window_between_workspaces(&src_ws_id, &dst_ws_id) {
-            return false;
-        }
-        self.focus_output(target_name)
+        self.move_active_window_between_workspaces_with_follow(&src_ws_id, &dst_ws_id, follow)
     }
 
     #[must_use]
@@ -4367,6 +4600,7 @@ impl KomaState {
             .as_ref()
             .is_some_and(|special_id| special_id != hit_ws_id)
             .then_some(win_id);
+        let prev_effective = self.effective_interactive_ws_id();
         if let Some(hit_out) = self.output_at_point_strict(global_pos) {
             let hit_out_name = hit_out.name();
             self.focused_output_name = Some(hit_out_name.clone());
@@ -4383,6 +4617,26 @@ impl KomaState {
         self.focus_active_deck_window();
         // Click/`follow_mouse = normal` focus can switch the displayed workspace.
         sync_ext_workspaces(self);
+        let new_effective = self.effective_interactive_ws_id();
+        if new_effective != prev_effective {
+            let out_name = self.focused_output_name.clone();
+            let presentation = match self
+                .workspaces
+                .get(&new_effective)
+                .map(|ws| &ws.presentation)
+            {
+                Some(PresentationTarget::Offscreen { .. }) => "headless",
+                _ if self
+                    .workspaces
+                    .get(&new_effective)
+                    .is_some_and(|ws| ws.is_special) =>
+                {
+                    "special"
+                }
+                _ => "physical",
+            };
+            self.emit_workspace_activated(&new_effective, out_name.as_deref(), presentation);
+        }
         self.queue_redraw();
     }
 
@@ -4397,6 +4651,7 @@ impl KomaState {
     ) {
         self.cancel_keybind_repeat_for_external_change("pointer_focus");
         self.focused_ondemand_layer = None;
+        let prev_effective = self.effective_interactive_ws_id();
         if let Some(hit_out) = self.output_at_point_strict(global_pos) {
             let hit_out_name = hit_out.name();
             self.focused_output_name = Some(hit_out_name.clone());
@@ -4410,6 +4665,19 @@ impl KomaState {
         self.focus_active_deck_window();
         // Hovering a window on another output can switch the displayed workspace.
         sync_ext_workspaces(self);
+        let new_effective = self.effective_interactive_ws_id();
+        if new_effective != prev_effective {
+            let out_name = self.focused_output_name.clone();
+            let presentation = match self
+                .workspaces
+                .get(&new_effective)
+                .map(|ws| &ws.presentation)
+            {
+                Some(PresentationTarget::Offscreen { .. }) => "headless",
+                _ => "physical",
+            };
+            self.emit_workspace_activated(&new_effective, out_name.as_deref(), presentation);
+        }
         self.queue_redraw();
     }
 
@@ -6164,12 +6432,21 @@ impl KomaState {
                     .workspaces
                     .get(&active_ws)
                     .map_or_else(|| active_ws.to_string(), |w| w.name.clone());
+                let loc = out.current_location();
+                let transform = smithay_transform_to_koma(out.current_transform())
+                    .as_str()
+                    .to_owned();
+                let enabled = self.output_layout.entry(&name).is_none_or(|e| e.enabled);
                 LuaOutputInfo {
                     focused: focused_out_name.as_deref() == Some(name.as_str()),
                     name,
+                    x: loc.x,
+                    y: loc.y,
                     width,
                     height,
                     scale,
+                    transform,
+                    enabled,
                     refresh_mhz,
                     active_workspace: ws_name,
                 }
@@ -6196,11 +6473,18 @@ impl KomaState {
                     PresentationTarget::Offscreen { .. } => "headless",
                 }
                 .to_owned();
+                let displayed_on = self
+                    .output_workspaces
+                    .iter()
+                    .find(|(_, assigned)| **assigned == ws.id)
+                    .map(|(name, _)| name.clone());
                 LuaWorkspaceInfo {
                     id: ws.id.to_string(),
                     name: ws.name.clone(),
                     layout,
                     presentation,
+                    bound_output: ws.bound_output.as_ref().map(|o| o.as_str().to_owned()),
+                    displayed_on,
                     focused_window_id: ws.active_window().map(|id| id.slot),
                     window_count: count,
                     active: ws.id == active_ws_id,
@@ -8444,5 +8728,117 @@ pub(crate) mod tests {
         // Unregistering the output clears both tracked focus and layout entry.
         state.unregister_output(&edp);
         assert_eq!(state.focused_output_name(), None);
+    }
+
+    #[test]
+    fn issue_161_hyprland_style_bound_move_swap_and_pull_workspaces() {
+        let (_el, _disp, mut state) = make_headless_test_state();
+        let edp = test_output("eDP-1");
+        let hdmi = test_output("HDMI-A-1");
+        state.test_outputs = vec![edp.clone(), hdmi.clone()];
+        state.register_or_update_output(&edp, Some((0, 0)), SafeAreaInsets::default(), true);
+        state.register_or_update_output(&hdmi, Some((1920, 0)), SafeAreaInsets::default(), true);
+
+        let ws1 = state.active_workspace_for_output("eDP-1");
+        let ws2 = state.active_workspace_for_output("HDMI-A-1");
+        let ws3 = state.ensure_workspace_by_name_or_id("3");
+        let ws4 = state.ensure_workspace_by_name_or_id("4");
+        if let Some(w) = state.workspaces.get_mut(&ws3) {
+            w.bound_output = Some(OutputId::new("eDP-1"));
+        }
+        if let Some(w) = state.workspaces.get_mut(&ws4) {
+            w.bound_output = Some(OutputId::new("HDMI-A-1"));
+        }
+
+        // 1. Focusing a workspace bound to HDMI-A-1 from eDP-1 switches focus to HDMI-A-1 and
+        //    displays it there without overwriting eDP-1's active workspace.
+        assert!(state.focus_output("eDP-1"));
+        assert!(state.focus_workspace(&ws4));
+        assert_eq!(state.focused_output_name().as_deref(), Some("HDMI-A-1"));
+        assert_eq!(state.active_workspace_for_output("HDMI-A-1"), ws4);
+        assert_eq!(state.active_workspace_for_output("eDP-1"), ws1);
+
+        // 2. Pulling ws3 onto HDMI-A-1 (`focus_workspace_on_current_output`) displays ws3 on
+        //    HDMI-A-1 while preserving its `bound_output = Some("eDP-1")`.
+        assert!(state.focus_workspace_on_current_output(&ws3));
+        assert_eq!(state.focused_output_name().as_deref(), Some("HDMI-A-1"));
+        assert_eq!(state.active_workspace_for_output("HDMI-A-1"), ws3);
+        assert_eq!(
+            state
+                .workspaces
+                .get(&ws3)
+                .and_then(|w| w.bound_output.as_ref().map(OutputId::as_str)),
+            Some("eDP-1")
+        );
+
+        // 3. `swap_active_workspaces` swaps the displayed workspaces between eDP-1 and HDMI-A-1.
+        assert!(state.swap_active_workspaces("eDP-1", "HDMI-A-1"));
+        assert_eq!(state.active_workspace_for_output("eDP-1"), ws3);
+        assert_eq!(state.active_workspace_for_output("HDMI-A-1"), ws1);
+        assert_eq!(state.active_ws_id, ws1);
+
+        // 4. `move_workspace_to_output` moves an off-screen workspace to HDMI-A-1 and updates its
+        //    `bound_output` so it stays there on subsequent switches.
+        assert!(state.move_workspace_to_output(&ws2, "HDMI-A-1"));
+        assert_eq!(state.focused_output_name().as_deref(), Some("HDMI-A-1"));
+        assert_eq!(state.active_workspace_for_output("HDMI-A-1"), ws2);
+        assert_eq!(
+            state
+                .workspaces
+                .get(&ws2)
+                .and_then(|w| w.bound_output.as_ref().map(OutputId::as_str)),
+            Some("HDMI-A-1")
+        );
+
+        // 5. `move_workspace_to_output` on an already-displayed workspace swaps both outputs so
+        //    neither monitor goes blank, then focuses the destination output.
+        assert!(state.move_workspace_to_output(&ws3, "HDMI-A-1"));
+        assert_eq!(state.focused_output_name().as_deref(), Some("HDMI-A-1"));
+        assert_eq!(state.active_workspace_for_output("HDMI-A-1"), ws3);
+        assert_eq!(state.active_workspace_for_output("eDP-1"), ws2);
+        assert_eq!(
+            state
+                .workspaces
+                .get(&ws3)
+                .and_then(|w| w.bound_output.as_ref().map(OutputId::as_str)),
+            Some("HDMI-A-1")
+        );
+
+        // 6. Hot-unplugging HDMI-A-1 keeps its bound workspace accessible on eDP-1.
+        state.test_outputs.retain(|o| o.name() != "HDMI-A-1");
+        state.unregister_output(&hdmi);
+        assert_eq!(state.focused_output_name().as_deref(), Some("eDP-1"));
+        assert!(state.focus_workspace(&ws4));
+        assert_eq!(state.focused_output_name().as_deref(), Some("eDP-1"));
+        assert_eq!(state.active_workspace_for_output("eDP-1"), ws4);
+        assert_eq!(
+            state
+                .workspaces
+                .get(&ws4)
+                .and_then(|w| w.bound_output.as_ref().map(OutputId::as_str)),
+            Some("HDMI-A-1")
+        );
+    }
+
+    #[test]
+    fn issue_161_focus_at_startup_selects_configured_monitor() {
+        let (_el, _disp, mut state) = make_headless_test_state();
+        state
+            .lua_sandbox
+            .eval_init_lua(
+                r#"
+                koma.monitor({ output = "eDP-1", scale = 1.0 })
+                koma.monitor({ output = "HDMI-A-1", scale = 1.0, focus_at_startup = true })
+                "#,
+            )
+            .expect("config parses");
+        let edp = test_output("eDP-1");
+        let hdmi = test_output("HDMI-A-1");
+        state.test_outputs = vec![edp.clone(), hdmi.clone()];
+        state.register_or_update_output(&edp, Some((0, 0)), SafeAreaInsets::default(), true);
+        assert_eq!(state.focused_output_name().as_deref(), Some("eDP-1"));
+
+        state.register_or_update_output(&hdmi, Some((1920, 0)), SafeAreaInsets::default(), true);
+        assert_eq!(state.focused_output_name().as_deref(), Some("HDMI-A-1"));
     }
 }

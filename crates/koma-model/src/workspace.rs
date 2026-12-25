@@ -50,6 +50,11 @@ pub struct WorkspaceState {
     pub vseat_id: SeatId,
     pub viewport: LogicalViewport,
     pub presentation: PresentationTarget,
+    /// Configured home monitor (`koma.workspace({ preferred_output = "..." })` or an explicit
+    /// `ws.move_to_output` rebind). Kept distinct from `presentation` so temporarily showing the
+    /// workspace on another output (e.g. while its bound monitor is unplugged or pulled via
+    /// `focus_on_current_monitor`) does not erase the user's configured binding.
+    pub bound_output: Option<OutputId>,
     pub layout_mode: LayoutMode,
     pub dwindle: DwindleTree,
     pub deck: DeckStashStack,
@@ -120,6 +125,7 @@ impl WorkspaceState {
             vseat_id,
             viewport,
             presentation,
+            bound_output: None,
             layout_mode,
             dwindle: DwindleTree::new(dwindle_cfg),
             deck: DeckStashStack::default(),

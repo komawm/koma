@@ -881,15 +881,17 @@ fn reconcile_declarative_workspaces(
             let vp = existing.viewport;
             existing.scrolling.update_config(s_cfg, vp, now_ms);
             existing.set_layout_mode(effective_layout, now_ms);
-            // Propagate `preferred_output` onto pre-seeded `ws_01` (initially `Physical("primary")`)
-            // and any unclaimed physical workspace so startup output matching picks `"1"` (`#110`).
-            if !is_headless
-                && !existing.is_special
-                && !bound_to_output
-                && matches!(existing.presentation, PresentationTarget::Physical(_))
-                && let Some(out_id) = &spec.preferred_output
-            {
-                existing.presentation = PresentationTarget::Physical(out_id.clone());
+            // Propagate `preferred_output` onto `bound_output` so workspace switching respects the
+            // user's configured monitor binding, and onto pre-seeded/unclaimed physical workspaces
+            // so startup output matching picks `"1"` (`#110`).
+            if !is_headless && !existing.is_special {
+                existing.bound_output = spec.preferred_output.clone();
+                if !bound_to_output
+                    && matches!(existing.presentation, PresentationTarget::Physical(_))
+                    && let Some(out_id) = &spec.preferred_output
+                {
+                    existing.presentation = PresentationTarget::Physical(out_id.clone());
+                }
             }
             // The reload owns the opt-out flags, so flipping `persistent` or `dismiss_on_click` in
             // `init.lua` takes effect without restarting the compositor.
@@ -935,6 +937,9 @@ fn reconcile_declarative_workspaces(
             effective_layout,
             now_ms,
         );
+        if !is_headless && !ws.is_special {
+            ws.bound_output = spec.preferred_output.clone();
+        }
         let mut d_cfg = registry.dwindle;
         let mut s_cfg = registry.scrolling.clone();
         if use_spec_gaps {

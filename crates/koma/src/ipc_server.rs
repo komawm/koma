@@ -881,26 +881,202 @@ pub(crate) fn dispatch_rpc(
                 .ok_or_else(|| IpcError::new(ErrorSymbol::ErrInvalidParams, "missing ws_id"))?
                 .to_owned();
 
+            let on_current_output = req
+                .params
+                .get("on_current_output")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
             // Resolve existing workspaces only: a bar click must not silently create
             // one. The keybind path keeps its create-on-demand behaviour. Exact ids win over
             // names, so a workspace merely *named* `ws_01` cannot shadow workspace id `ws_01`.
-            if state.find_workspace_by_id_or_name(&query).is_none() {
+            let Some(ws_id) = state.find_workspace_by_id_or_name(&query) else {
                 return Err(IpcError::new(
                     ErrorSymbol::ErrNotFound,
                     format!("unknown workspace {query}"),
                 ));
-            }
+            };
 
-            crate::keybind_dispatcher::execute_action_descriptor(
-                state,
-                koma_lua::ActionDescriptor::WorkspaceFocus(query.clone()),
-                false,
-            );
+            if on_current_output {
+                state.focus_workspace_on_current_output(&ws_id);
+            } else {
+                crate::keybind_dispatcher::execute_action_descriptor(
+                    state,
+                    koma_lua::ActionDescriptor::WorkspaceFocus(query.clone()),
+                    false,
+                );
+            }
 
             Ok((
                 json!({
                     "focused": query,
                     "active_ws_id": state.active_ws_id.as_str(),
+                    "focused_output": state.focused_output_name,
+                    "on_current_output": on_current_output,
+                }),
+                Vec::new(),
+            ))
+        }
+
+        "ws.move_to_output" => {
+            if channel != SocketChannel::Admin {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrCapabilityDenied,
+                    "ws.move_to_output is restricted to koma-admin.sock",
+                ));
+            }
+            let target_output = req
+                .params
+                .get("output")
+                .or_else(|| req.params.get("monitor"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| IpcError::new(ErrorSymbol::ErrInvalidParams, "missing output"))?
+                .to_owned();
+            if state.available_output(&target_output).is_none() {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrNotFound,
+                    format!("unknown or disabled output {target_output}"),
+                ));
+            }
+            let ws_id = match req
+                .params
+                .get("ws_id")
+                .or_else(|| req.params.get("workspace"))
+                .or_else(|| req.params.get("name"))
+                .and_then(Value::as_str)
+            {
+                Some(query) => state.find_workspace_by_id_or_name(query).ok_or_else(|| {
+                    IpcError::new(
+                        ErrorSymbol::ErrNotFound,
+                        format!("unknown workspace {query}"),
+                    )
+                })?,
+                None => state.effective_interactive_ws_id(),
+            };
+            let moved = state.move_workspace_to_output(&ws_id, &target_output);
+            Ok((
+                json!({
+                    "ws_id": ws_id.as_str(),
+                    "output": target_output,
+                    "moved": moved,
+                    "active_ws_id": state.active_ws_id.as_str(),
+                    "focused_output": state.focused_output_name,
+                }),
+                Vec::new(),
+            ))
+        }
+
+        "ws.swap_outputs" => {
+            if channel != SocketChannel::Admin {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrCapabilityDenied,
+                    "ws.swap_outputs is restricted to koma-admin.sock",
+                ));
+            }
+            let output_a = req
+                .params
+                .get("output_a")
+                .or_else(|| req.params.get("output"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| IpcError::new(ErrorSymbol::ErrInvalidParams, "missing output_a"))?
+                .to_owned();
+            let output_b = req
+                .params
+                .get("output_b")
+                .or_else(|| req.params.get("other"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| state.focused_output_name())
+                .ok_or_else(|| IpcError::new(ErrorSymbol::ErrInvalidParams, "missing output_b"))?;
+            if state.available_output(&output_a).is_none() {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrNotFound,
+                    format!("unknown or disabled output {output_a}"),
+                ));
+            }
+            if state.available_output(&output_b).is_none() {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrNotFound,
+                    format!("unknown or disabled output {output_b}"),
+                ));
+            }
+            let swapped = state.swap_active_workspaces(&output_a, &output_b);
+            Ok((
+                json!({
+                    "output_a": output_a,
+                    "output_b": output_b,
+                    "swapped": swapped,
+                    "active_ws_id": state.active_ws_id.as_str(),
+                    "focused_output": state.focused_output_name,
+                }),
+                Vec::new(),
+            ))
+        }
+
+        "output.focus" => {
+            if channel != SocketChannel::Admin {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrCapabilityDenied,
+                    "output.focus is restricted to koma-admin.sock",
+                ));
+            }
+            let target_output = req
+                .params
+                .get("output")
+                .or_else(|| req.params.get("name"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| IpcError::new(ErrorSymbol::ErrInvalidParams, "missing output"))?
+                .to_owned();
+            if state.available_output(&target_output).is_none() {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrNotFound,
+                    format!("unknown or disabled output {target_output}"),
+                ));
+            }
+            let focused = state.focus_output(&target_output);
+            Ok((
+                json!({
+                    "focused": focused,
+                    "focused_output": state.focused_output_name,
+                    "active_ws_id": state.active_ws_id.as_str(),
+                }),
+                Vec::new(),
+            ))
+        }
+
+        "win.move_to_output" => {
+            if channel != SocketChannel::Admin {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrCapabilityDenied,
+                    "win.move_to_output is restricted to koma-admin.sock",
+                ));
+            }
+            let target_output = req
+                .params
+                .get("output")
+                .or_else(|| req.params.get("monitor"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| IpcError::new(ErrorSymbol::ErrInvalidParams, "missing output"))?
+                .to_owned();
+            let follow = req
+                .params
+                .get("follow")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if state.available_output(&target_output).is_none() {
+                return Err(IpcError::new(
+                    ErrorSymbol::ErrNotFound,
+                    format!("unknown or disabled output {target_output}"),
+                ));
+            }
+            let moved = state.move_active_window_to_output_with_follow(&target_output, follow);
+            Ok((
+                json!({
+                    "output": target_output,
+                    "followed": follow && moved,
+                    "moved": moved,
+                    "active_ws_id": state.active_ws_id.as_str(),
+                    "focused_output": state.focused_output_name,
                 }),
                 Vec::new(),
             ))
@@ -1008,10 +1184,18 @@ pub(crate) fn dispatch_rpc(
                     })
                     .collect();
 
+                let displayed_on = state
+                    .output_workspaces
+                    .iter()
+                    .find(|(_, assigned)| **assigned == ws_id)
+                    .map(|(name, _)| name.clone());
                 list.push(json!({
                     "ws_id": ws_id,
                     "name": ws.name,
                     "focused": ws_id == state.active_ws_id,
+                    "active_on_output": displayed_on.is_some(),
+                    "displayed_on": displayed_on,
+                    "bound_output": ws.bound_output.as_ref().map(|o| o.as_str()),
                     "is_special": ws.is_special,
                     "layout_mode": ws.layout_mode,
                     "frame_tier": ws.frame_clock.current_tier(now_ms),
@@ -1023,19 +1207,31 @@ pub(crate) fn dispatch_rpc(
                     "stash_windows": stash_wins,
                 }));
             }
-            // Output to workspace mapping, so "which workspace is monitor 2 on?" is answerable
-            // without moving windows around (komawm/koma#95). Sorted for a stable document.
-            let mut outputs: Vec<(&String, &WorkspaceId)> =
-                state.output_workspaces.iter().collect();
-            outputs.sort_by(|a, b| a.0.cmp(b.0));
-            let outputs: Vec<Value> = outputs
+            // Output to workspace mapping + layout geometry, so "which workspace is monitor 2 on?"
+            // is answerable without moving windows around (komawm/koma#95, #161). Sorted for a
+            // stable document.
+            let mut output_names: std::collections::BTreeSet<String> =
+                state.output_workspaces.keys().cloned().collect();
+            for entry in state.output_layout.entries() {
+                output_names.insert(entry.name.clone());
+            }
+            let outputs: Vec<Value> = output_names
                 .into_iter()
-                .map(|(name, ws_id)| {
+                .map(|name| {
+                    let ws_id = state.output_workspaces.get(&name);
+                    let entry = state.output_layout.entry(&name);
                     json!({
                         "name": name,
                         "ws_id": ws_id,
-                        "ws_name": state.workspaces.get(ws_id).map(|ws| ws.name.clone()),
+                        "ws_name": ws_id.and_then(|id| state.workspaces.get(id).map(|ws| ws.name.clone())),
                         "focused": state.focused_output_name.as_deref() == Some(name.as_str()),
+                        "enabled": entry.is_none_or(|e| e.enabled),
+                        "x": entry.map(|e| e.resolved_pos.0),
+                        "y": entry.map(|e| e.resolved_pos.1),
+                        "width": entry.map(|e| e.logical_w),
+                        "height": entry.map(|e| e.logical_h),
+                        "scale": entry.map(|e| e.scale),
+                        "transform": entry.map(|e| e.transform.as_str()),
                     })
                 })
                 .collect();

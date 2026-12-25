@@ -2404,6 +2404,32 @@ pub fn execute_action_descriptor(
                 .move_active_window_between_workspaces_with_follow(&src_ws_id, &dst_ws_id, follow);
         }
 
+        ActionDescriptor::WorkspaceFocusOnCurrentMonitor(workspace) => {
+            let ws_id = state.ensure_workspace_by_name_or_id(&workspace);
+            let _ = state.focus_workspace_on_current_output(&ws_id);
+        }
+
+        ActionDescriptor::WorkspaceMoveToMonitor { workspace, monitor } => {
+            let ws_id = match workspace {
+                Some(ref name) => state.ensure_workspace_by_name_or_id(name),
+                None => state.effective_interactive_ws_id(),
+            };
+            let _ = state.move_workspace_to_output(&ws_id, &monitor);
+        }
+
+        ActionDescriptor::WorkspaceMoveToMonitorDirection(dir_raw) => {
+            if let Some(dir) = CardinalDir::parse(&dir_raw)
+                && let Some(cur_out) = state.focused_output_name()
+                && let Some(next_out) = state
+                    .output_layout
+                    .neighbor_in_direction(&cur_out, dir)
+                    .map(str::to_owned)
+            {
+                let ws_id = state.effective_interactive_ws_id();
+                let _ = state.move_workspace_to_output(&ws_id, &next_out);
+            }
+        }
+
         ActionDescriptor::WindowMoveToMonitor(target_monitor) => {
             let _ = state.move_active_window_to_output(&target_monitor);
         }
@@ -2420,6 +2446,22 @@ pub fn execute_action_descriptor(
             }
         }
 
+        ActionDescriptor::WindowMoveToMonitorSilent(target_monitor) => {
+            let _ = state.move_active_window_to_output_with_follow(&target_monitor, false);
+        }
+
+        ActionDescriptor::WindowMoveToMonitorSilentDirection(dir_raw) => {
+            if let Some(dir) = CardinalDir::parse(&dir_raw)
+                && let Some(cur_out) = state.focused_output_name()
+                && let Some(next_out) = state
+                    .output_layout
+                    .neighbor_in_direction(&cur_out, dir)
+                    .map(str::to_owned)
+            {
+                let _ = state.move_active_window_to_output_with_follow(&next_out, false);
+            }
+        }
+
         ActionDescriptor::MonitorFocus(target_monitor) => {
             let _ = state.focus_output(&target_monitor);
         }
@@ -2433,6 +2475,13 @@ pub fn execute_action_descriptor(
                     .map(str::to_owned)
             {
                 let _ = state.focus_output(&next_out);
+            }
+        }
+
+        ActionDescriptor::MonitorSwapWorkspaces { monitor, other } => {
+            let other_name = other.or_else(|| state.focused_output_name());
+            if let Some(other_name) = other_name {
+                let _ = state.swap_active_workspaces(&monitor, &other_name);
             }
         }
 
@@ -2934,15 +2983,15 @@ pub fn execute_action_descriptor(
 }
 
 fn cycle_workspace_focus(state: &mut KomaState, forward: bool) {
-    let mut ids: Vec<WorkspaceId> = state
-        .workspaces
-        .iter()
-        .filter(|(_, ws)| {
-            !ws.is_special && matches!(ws.presentation, PresentationTarget::Physical(_))
+    let ids: Vec<WorkspaceId> = state
+        .ordered_workspace_ids()
+        .into_iter()
+        .filter(|id| {
+            state.workspaces.get(id).is_some_and(|ws| {
+                !ws.is_special && matches!(ws.presentation, PresentationTarget::Physical(_))
+            })
         })
-        .map(|(id, _)| id.clone())
         .collect();
-    ids.sort();
     if ids.len() <= 1 {
         return;
     }

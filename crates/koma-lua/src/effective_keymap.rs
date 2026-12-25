@@ -475,6 +475,26 @@ pub fn describe_action(action: &ActionDescriptor) -> String {
                 None => format!("koma.act.workspace.set_layout({})", lua_quote(&layout)),
             }
         }
+        ActionDescriptor::WorkspaceFocusOnCurrentMonitor(ws) => {
+            format!(
+                "koma.act.workspace.focus_on_current_monitor({})",
+                lua_quote(ws)
+            )
+        }
+        ActionDescriptor::WorkspaceMoveToMonitor { workspace, monitor } => match workspace {
+            Some(ws) => format!(
+                "koma.act.workspace.move_to_monitor({}, {})",
+                lua_quote(monitor),
+                lua_quote(ws)
+            ),
+            None => format!("koma.act.workspace.move_to_monitor({})", lua_quote(monitor)),
+        },
+        ActionDescriptor::WorkspaceMoveToMonitorDirection(dir) => {
+            format!(
+                "koma.act.workspace.move_to_monitor_direction({})",
+                lua_quote(dir)
+            )
+        }
         ActionDescriptor::WindowFocus(win) => format!("koma.act.window.focus({win})"),
         ActionDescriptor::MonitorFocus(name) => {
             format!("koma.act.monitor.focus({})", lua_quote(name))
@@ -482,12 +502,32 @@ pub fn describe_action(action: &ActionDescriptor) -> String {
         ActionDescriptor::MonitorFocusDirection(dir) => {
             format!("koma.act.monitor.focus_direction({})", lua_quote(dir))
         }
+        ActionDescriptor::MonitorSwapWorkspaces { monitor, other } => match other {
+            Some(other) => format!(
+                "koma.act.monitor.swap_workspaces({}, {})",
+                lua_quote(monitor),
+                lua_quote(other)
+            ),
+            None => format!("koma.act.monitor.swap_workspaces({})", lua_quote(monitor)),
+        },
         ActionDescriptor::WindowMoveToMonitor(name) => {
             format!("koma.act.window.move_to_monitor({})", lua_quote(name))
         }
         ActionDescriptor::WindowMoveToMonitorDirection(dir) => {
             format!(
                 "koma.act.window.move_to_monitor_direction({})",
+                lua_quote(dir)
+            )
+        }
+        ActionDescriptor::WindowMoveToMonitorSilent(name) => {
+            format!(
+                "koma.act.window.move_to_monitor({}, {{ follow = false }})",
+                lua_quote(name)
+            )
+        }
+        ActionDescriptor::WindowMoveToMonitorSilentDirection(dir) => {
+            format!(
+                "koma.act.window.move_to_monitor_direction({}, {{ follow = false }})",
                 lua_quote(dir)
             )
         }
@@ -558,12 +598,18 @@ pub fn group_for_action(action: &ActionDescriptor) -> &'static str {
         | ActionDescriptor::WindowFocus(_) => GROUP_FOCUS,
         ActionDescriptor::WindowMoveToWorkspace { .. }
         | ActionDescriptor::WorkspaceFocus(_)
+        | ActionDescriptor::WorkspaceFocusOnCurrentMonitor(_)
+        | ActionDescriptor::WorkspaceMoveToMonitor { .. }
+        | ActionDescriptor::WorkspaceMoveToMonitorDirection(_)
         | ActionDescriptor::WorkspaceFocusNext
         | ActionDescriptor::WorkspaceFocusPrev
         | ActionDescriptor::WorkspacePeek(_)
         | ActionDescriptor::WorkspaceSetLayout { .. }
         | ActionDescriptor::WindowMoveToMonitor(_)
-        | ActionDescriptor::WindowMoveToMonitorDirection(_) => GROUP_WORKSPACES,
+        | ActionDescriptor::WindowMoveToMonitorDirection(_)
+        | ActionDescriptor::WindowMoveToMonitorSilent(_)
+        | ActionDescriptor::WindowMoveToMonitorSilentDirection(_)
+        | ActionDescriptor::MonitorSwapWorkspaces { .. } => GROUP_WORKSPACES,
         ActionDescriptor::ScratchpadToggle(_) | ActionDescriptor::ScratchpadMoveWindow { .. } => {
             GROUP_SCRATCHPAD
         }
