@@ -974,17 +974,15 @@ impl TtyBackendState {
             warn!("failed initializing dmabuf global after render node promotion: {err:#}");
         }
 
-        // A display-only primary must allocate scanout buffers from its own GBM device or an
-        // explicit render override (`komawm/koma#2`, Apple Silicon `apple-drm` + `asahi`).
-        let allocator_gbm = if render_node.is_some() || is_primary {
-            gbm.clone()
-        } else if let Some(explicit_gbm) = &self.explicit_render_gbm {
-            explicit_gbm.clone()
-        } else if let Some(primary_dev) = self.devices.get(&self.primary_node) {
-            primary_dev.gbm.clone()
-        } else {
-            gbm.clone()
-        };
+        // Scanout buffers must come from the card that owns this output's CRTC: a buffer
+        // allocated on one card's GBM device but scanned out through another card's CRTC fails
+        // `DRM_IOCTL_MODE_ADDFB2` with `EINVAL` (seen on hybrid Intel+NVIDIA laptops where
+        // HDMI-A-1 belongs to NVIDIA `card0`/`renderD129` while Intel `card1`/`renderD128` is
+        // `boot_vga`). Both hardware-rendered cards (`render_node.is_some()`) and display-only
+        // cards allocate from their own GBM device; never borrow `explicit_render_gbm` across
+        // cards.
+        let _allocator_node = allocator_card_node(render_node, is_primary, node);
+        let allocator_gbm = gbm.clone();
         let allocator = GbmAllocator::new(
             allocator_gbm,
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
@@ -1228,26 +1226,24 @@ impl TtyBackendState {
             .map(|c| c.safe_area)
             .unwrap_or_default();
 
+        let (is_display_only, is_software) = self.devices.get(&node).map_or((false, false), |d| {
+            (d.render_node.is_none(), d.software_rendering)
+        });
+        // Every consumer of the output's buffers (allocator, framebuffer exporter, dmabuf
+        // feedback, renderer) must agree on one render node. A device without a dedicated render
+        // node is display-only: its own card node is the only sensible target, and using the
+        // global `primary_render_node` here would pair one card's BO with another card's CRTC,
+        // which the kernel rejects (`EINVAL` from `DRM_IOCTL_MODE_ADDFB2`).
         let target_render_node = self
             .devices
             .get(&node)
             .and_then(|d| d.render_node)
-            .unwrap_or(self.primary_render_node);
-
-        let (is_display_only, is_software) = self.devices.get(&node).map_or((false, false), |d| {
-            (d.render_node.is_none(), d.software_rendering)
-        });
+            .unwrap_or(node);
 
         let (raw_render_formats, render_formats): (FormatSet, FormatSet) = {
             let renderer = self.gpu_manager.single_renderer(&target_render_node)?;
             let raw_formats = renderer.as_ref().egl_context().dmabuf_render_formats();
-            let filtered = filter_render_formats(
-                raw_formats,
-                self.primary_render_node,
-                target_render_node,
-                is_display_only,
-                is_software,
-            );
+            let filtered = filter_render_formats(raw_formats, is_display_only, is_software);
             (raw_formats.clone(), filtered)
         };
 
@@ -1304,7 +1300,7 @@ impl TtyBackendState {
                 .iter()
                 .copied();
             let exporter =
-                GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into());
+                GbmFramebufferExporter::new(device.gbm.clone(), Some(target_render_node).into());
             match DrmCompositor::new(
                 OutputModeSource::Auto(output.downgrade()),
                 drm_surface,
@@ -1336,7 +1332,10 @@ impl TtyBackendState {
                         retry_surface,
                         None,
                         device.allocator.clone(),
-                        GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
+                        GbmFramebufferExporter::new(
+                            device.gbm.clone(),
+                            Some(target_render_node).into(),
+                        ),
                         SUPPORTED_COLOR_FORMATS_8BIT.iter().copied(),
                         invalid_mod_formats,
                         device.drm.cursor_size(),
@@ -1359,7 +1358,7 @@ impl TtyBackendState {
                     self.primary_render_node,
                     target_render_node,
                     is_display_only,
-                    node,
+                    target_render_node,
                 ) {
                     Ok(feedback) => Some(feedback),
                     Err(err) => {
@@ -1387,6 +1386,8 @@ impl TtyBackendState {
             refresh_hz = (f64::from(wl_mode.refresh) / 1000.0),
             scale = scale_factor,
             transform = ?output_transform,
+            render_node = ?target_render_node,
+            cross_gpu = (target_render_node != self.primary_render_node),
             "initialized atomic KMS DrmCompositor surface"
         );
 
@@ -1666,26 +1667,39 @@ fn try_register_egl_render_node(
     Ok(render_node)
 }
 
+/// Which DRM card a device's scanout buffers must be allocated on.
+///
+/// Scanout buffers must always be allocated on the card that owns the CRTC (`card_node`), whether
+/// that card has its own hardware EGL render node or is display-only. The kernel rejects a buffer
+/// allocated on another card's GBM device with `EINVAL` when added as a framebuffer on this card's
+/// CRTC (`DRM_IOCTL_MODE_ADDFB2`).
+fn allocator_card_node<N: Copy>(_render_node: Option<N>, _is_primary: bool, card_node: N) -> N {
+    card_node
+}
+
 /// Filters EGL `dmabuf_render_formats()` for a DRM connector's scanout compositor.
 ///
-/// Cross-GPU (`target_render_node != primary_render_node`) and display-only outputs restrict
-/// allocation to `Modifier::Linear` so cross-device scanout avoids tiled modifier negotiation
-/// failures or `cpu-copy` fallbacks. Software rasterizers (`kms_swrast`) allow `Linear | Invalid`,
-/// while same-GPU hardware outputs preserve non-CCS tiled modifiers and exclude high-bandwidth
-/// Intel CCS modifiers (`niri/src/backend/tty.rs` lines 1440-1458).
-fn filter_render_formats<N: Eq>(
+/// Only display-only outputs (`render_node.is_none()`) restrict compositor allocation to
+/// `Modifier::Linear` (`niri/src/backend/tty.rs` lines 1435-1438). Hardware cross-GPU outputs
+/// (e.g. an NVIDIA dGPU with its own render node while an Intel iGPU is `primary_render_node`)
+/// allocate on their own card's GBM device and render via `MultiRenderer`, so they MUST retain
+/// their native non-CCS modifiers: restricting them to `Modifier::Linear` yields
+/// `NoSupportedRendererFormat` on NVIDIA and forces a fallback to legacy `ADDFB` (`EINVAL`).
+/// Cross-GPU `Modifier::Linear` filtering belongs on client `DmabufFeedback` scanout tranches in
+/// [`collect_scanout_feedback_formats`] instead (`niri/src/backend/tty.rs` lines 2972-2980).
+/// Software rasterizers (`kms_swrast`) allow `Linear | Invalid`, while hardware outputs preserve
+/// non-CCS tiled modifiers and exclude high-bandwidth Intel CCS modifiers
+/// (`niri/src/backend/tty.rs` lines 1440-1458).
+fn filter_render_formats(
     raw_formats: &FormatSet,
-    primary_render_node: N,
-    target_render_node: N,
     is_display_only: bool,
     is_software: bool,
 ) -> FormatSet {
-    let is_cross_gpu = target_render_node != primary_render_node;
     raw_formats
         .iter()
         .copied()
         .filter(|fmt| {
-            if is_cross_gpu || is_display_only {
+            if is_display_only {
                 return fmt.modifier == Modifier::Linear;
             }
             if is_software {
@@ -2543,7 +2557,7 @@ fn render_single_drm_surface(
         return None;
     }
     let frame_start = std::time::Instant::now();
-    let target_render_node = device.render_node.unwrap_or(tty.primary_render_node);
+    let target_render_node = device.render_node.unwrap_or(node);
     let surface = device.surfaces.get_mut(&crtc)?;
     let out_name = surface.output.name();
     if state.output_power_state.is_output_off(&out_name) || !state.is_output_enabled(&out_name) {
@@ -3383,6 +3397,20 @@ mod tests {
         assert_eq!(reg.unregister_card(DGPU_CARD), Some(DGPU_RENDER));
     }
 
+    /// A device's scanout buffers must always be allocated on the card that owns the CRTC.
+    /// Even when a card has a distinct render node id (e.g. `card0` vs `renderD129`), returning
+    /// the card node ensures `explicit_render_gbm` is never borrowed across GPUs (`EINVAL` from
+    /// `DRM_IOCTL_MODE_ADDFB2`).
+    #[test]
+    fn allocator_matches_the_cards_own_render_node() {
+        // A card with its own render node (even with a distinct render dev id) stays on itself.
+        assert_eq!(allocator_card_node(Some(129_u32), false, 0_u32), 0_u32);
+        // A display-only primary has no render node; its own card device is all that exists.
+        assert_eq!(allocator_card_node(None::<u32>, true, 9_u32), 9_u32);
+        // A display-only secondary (Apple Silicon companion) must also stay on itself.
+        assert_eq!(allocator_card_node(None::<u32>, false, 9_u32), 9_u32);
+    }
+
     #[test]
     fn connector_policy_filters_non_desktop_unless_opted_in() {
         assert!(!connector_should_be_skipped(false, None));
@@ -3473,7 +3501,11 @@ mod tests {
             Modifier::Unrecognized(0x10000000000000b),
             Modifier::Unrecognized(0x10000000000000c),
         ];
-        let mut raw_vec = vec![linear, invalid, x_tiled, y_tiled];
+        let nvidia_block_linear = Format {
+            code: Fourcc::Argb8888,
+            modifier: Modifier::Unrecognized(0x0300000000606014),
+        };
+        let mut raw_vec = vec![linear, invalid, x_tiled, y_tiled, nvidia_block_linear];
         for modifier in ccs_modifiers {
             raw_vec.push(Format {
                 code: Fourcc::Argb8888,
@@ -3482,37 +3514,42 @@ mod tests {
         }
         let raw_formats: FormatSet = raw_vec.into_iter().collect();
 
-        // Same-GPU hardware output excludes Intel CCS modifiers and preserves tiled + linear + invalid.
-        let same_gpu = filter_render_formats(&raw_formats, 128_u32, 128_u32, false, false);
-        assert!(same_gpu.contains(&linear));
-        assert!(same_gpu.contains(&invalid));
-        assert!(same_gpu.contains(&x_tiled));
-        assert!(same_gpu.contains(&y_tiled));
+        // Hardware outputs (including cross-GPU outputs with their own render node, such as an
+        // NVIDIA dGPU driving HDMI while Intel iGPU is primary) exclude Intel CCS modifiers and
+        // preserve native tiled/block-linear + linear + invalid modifiers (`niri/src/backend/tty.rs`).
+        let hw = filter_render_formats(&raw_formats, false, false);
+        assert!(hw.contains(&linear));
+        assert!(hw.contains(&invalid));
+        assert!(hw.contains(&x_tiled));
+        assert!(hw.contains(&y_tiled));
+        assert!(hw.contains(&nvidia_block_linear));
         for modifier in ccs_modifiers {
-            assert!(!same_gpu.contains(&Format {
+            assert!(!hw.contains(&Format {
                 code: Fourcc::Argb8888,
                 modifier,
             }));
         }
 
-        // Cross-GPU (`target_render_node != primary_render_node`) restricts to `Modifier::Linear`.
-        let cross_gpu = filter_render_formats(&raw_formats, 128_u32, 129_u32, false, false);
-        assert_eq!(cross_gpu.iter().copied().collect::<Vec<_>>(), vec![linear]);
+        // Regression test for NVIDIA-only modifier sets (no Modifier::Linear advertised for AR24):
+        // must NOT become empty and trigger NoSupportedRendererFormat -> legacy fbadd EINVAL.
+        let nvidia_only: FormatSet = [nvidia_block_linear].into_iter().collect();
+        let filtered_nvidia = filter_render_formats(&nvidia_only, false, false);
+        assert!(filtered_nvidia.contains(&nvidia_block_linear));
 
-        // Display-only (`render_node.is_none()`) restricts to `Modifier::Linear` even when
-        // `target_render_node` borrows `primary_render_node`.
-        let display_only = filter_render_formats(&raw_formats, 128_u32, 128_u32, true, false);
+        // Display-only (`render_node.is_none()`) restricts to `Modifier::Linear`.
+        let display_only = filter_render_formats(&raw_formats, true, false);
         assert_eq!(
             display_only.iter().copied().collect::<Vec<_>>(),
             vec![linear]
         );
 
         // Software rasterizer allows `Linear | Invalid` only.
-        let software = filter_render_formats(&raw_formats, 128_u32, 128_u32, false, true);
+        let software = filter_render_formats(&raw_formats, false, true);
         assert!(software.contains(&linear));
         assert!(software.contains(&invalid));
         assert!(!software.contains(&x_tiled));
         assert!(!software.contains(&y_tiled));
+        assert!(!software.contains(&nvidia_block_linear));
         assert_eq!(software.iter().count(), 2);
     }
 
