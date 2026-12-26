@@ -376,7 +376,16 @@ fn drive_client_io(
         match read_res {
             Some(Ok(eof)) => saw_eof = eof,
             Some(Err(err)) => {
-                warn!(conn_id, "dropping IPC peer on read error: {err}");
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) {
+                    tracing::debug!(conn_id, "IPC peer disconnected: {err}");
+                } else {
+                    warn!(conn_id, "dropping IPC peer on read error: {err}");
+                }
                 return true;
             }
             None => return true,
@@ -2240,16 +2249,18 @@ fn execute_zero_copy_capture_frame(
     };
     let has_protected_blackout = scene_items.iter().any(|it| it.is_protected_surface);
 
+    let capture_slot_key = capture_surface_slot_key(&params.ws_id);
     let gpu_readout = backend.as_mut().and_then(|active_backend| {
+        let target_size: smithay::utils::Size<i32, smithay::utils::Physical> =
+            (viewport.width as i32, viewport.height as i32).into();
         let offscreen = offscreen_surfaces
-            .entry(params.ws_id.clone())
+            .entry(capture_slot_key)
             .or_insert_with(|| {
-                LazyOffscreenSurface::new(
-                    viewport.width as i32,
-                    viewport.height as i32,
-                    viewport.scale,
-                )
+                LazyOffscreenSurface::new(target_size.w, target_size.h, viewport.scale)
             });
+        if offscreen.size() != target_size || offscreen.scale() != Scale::from(viewport.scale) {
+            *offscreen = LazyOffscreenSurface::new(target_size.w, target_size.h, viewport.scale);
+        }
 
         active_backend.with_primary_renderer(|renderer| {
             let mut elements = assemble_workspace_elements(
@@ -2538,6 +2549,15 @@ fn parse_ipc_modulation(params: &Value) -> Result<koma_model::HandPathModulation
         tremor: parse_opt_f64("tremor")?,
     }
     .sanitized())
+}
+
+/// Namespaced key in `state.offscreen_surfaces` for `capture.frame` / overview thumbnails.
+///
+/// Using the real `WorkspaceId` would cause `ext_workspace::capture_snapshot` to treat a physical
+/// workspace as headless (`Hidden`) as soon as `Mod + Tab` or `capture.frame` captured it once.
+#[must_use]
+pub(crate) fn capture_surface_slot_key(ws_id: &WorkspaceId) -> WorkspaceId {
+    WorkspaceId::from(format!("__capture_{}", ws_id.as_str()).as_str())
 }
 
 fn vseat_response_disposition(state: &KomaState, ws_id: &WorkspaceId) -> DeliverySemantics {

@@ -234,17 +234,16 @@ pub fn arm_keybind_repeat_timer(state: &mut KomaState, is_bare_metal_tty: bool, 
     let Some(loop_handle) = state.loop_handle.clone() else {
         return;
     };
-    if let Some(previous) = state.keybind_repeat_timer_token.take() {
-        loop_handle.remove(previous);
-    }
+    state.keybind_repeat_timer_gen = state.keybind_repeat_timer_gen.wrapping_add(1);
+    let generation = state.keybind_repeat_timer_gen;
     let timer = calloop::timer::Timer::from_duration(Duration::from_millis(delay_ms.max(1)));
-    match loop_handle.insert_source(timer, move |_, _, state| {
-        state.keybind_repeat_timer_token = None;
-        drive_keybind_repeat(state, is_bare_metal_tty);
+    if let Err(err) = loop_handle.insert_source(timer, move |_, _, state| {
+        if state.keybind_repeat_timer_gen == generation {
+            drive_keybind_repeat(state, is_bare_metal_tty);
+        }
         calloop::timer::TimeoutAction::Drop
     }) {
-        Ok(token) => state.keybind_repeat_timer_token = Some(token),
-        Err(err) => debug!(%err, "failed arming keybind repeat timer"),
+        debug!(%err, "failed arming keybind repeat timer");
     }
 }
 
