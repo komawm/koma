@@ -981,7 +981,6 @@ impl TtyBackendState {
         // `boot_vga`). Both hardware-rendered cards (`render_node.is_some()`) and display-only
         // cards allocate from their own GBM device; never borrow `explicit_render_gbm` across
         // cards.
-        let _allocator_node = allocator_card_node(render_node, is_primary, node);
         let allocator_gbm = gbm.clone();
         let allocator = GbmAllocator::new(
             allocator_gbm,
@@ -1226,19 +1225,17 @@ impl TtyBackendState {
             .map(|c| c.safe_area)
             .unwrap_or_default();
 
-        let (is_display_only, is_software) = self.devices.get(&node).map_or((false, false), |d| {
-            (d.render_node.is_none(), d.software_rendering)
-        });
-        // Every consumer of the output's buffers (allocator, framebuffer exporter, dmabuf
-        // feedback, renderer) must agree on one render node. A device without a dedicated render
-        // node is display-only: its own card node is the only sensible target, and using the
-        // global `primary_render_node` here would pair one card's BO with another card's CRTC,
-        // which the kernel rejects (`EINVAL` from `DRM_IOCTL_MODE_ADDFB2`).
-        let target_render_node = self
-            .devices
-            .get(&node)
-            .and_then(|d| d.render_node)
-            .unwrap_or(node);
+        let (is_display_only, is_software, device_render_node) =
+            self.devices.get(&node).map_or((false, false, None), |d| {
+                (d.render_node.is_none(), d.software_rendering, d.render_node)
+            });
+        // Cards with their own render node render and allocate on themselves. Display-only cards
+        // (`render_node == None`, e.g. `apple-drm` + `asahi`) have no registered renderer of their
+        // own, so renderer selection falls back to `primary_render_node` while the GBM allocator
+        // stays card-local and `surface_scanout_node` stays on the owning card node.
+        let target_render_node =
+            scanout_renderer_node(device_render_node, self.primary_render_node);
+        let surface_scanout_node = device_render_node.unwrap_or(node);
 
         let (raw_render_formats, render_formats): (FormatSet, FormatSet) = {
             let renderer = self.gpu_manager.single_renderer(&target_render_node)?;
@@ -1300,7 +1297,7 @@ impl TtyBackendState {
                 .iter()
                 .copied();
             let exporter =
-                GbmFramebufferExporter::new(device.gbm.clone(), Some(target_render_node).into());
+                GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into());
             match DrmCompositor::new(
                 OutputModeSource::Auto(output.downgrade()),
                 drm_surface,
@@ -1332,10 +1329,7 @@ impl TtyBackendState {
                         retry_surface,
                         None,
                         device.allocator.clone(),
-                        GbmFramebufferExporter::new(
-                            device.gbm.clone(),
-                            Some(target_render_node).into(),
-                        ),
+                        GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
                         SUPPORTED_COLOR_FORMATS_8BIT.iter().copied(),
                         invalid_mod_formats,
                         device.drm.cursor_size(),
@@ -1358,7 +1352,7 @@ impl TtyBackendState {
                     self.primary_render_node,
                     target_render_node,
                     is_display_only,
-                    target_render_node,
+                    surface_scanout_node,
                 ) {
                     Ok(feedback) => Some(feedback),
                     Err(err) => {
@@ -1667,14 +1661,13 @@ fn try_register_egl_render_node(
     Ok(render_node)
 }
 
-/// Which DRM card a device's scanout buffers must be allocated on.
+/// Which registered EGL render node should composite frames for an output.
 ///
-/// Scanout buffers must always be allocated on the card that owns the CRTC (`card_node`), whether
-/// that card has its own hardware EGL render node or is display-only. The kernel rejects a buffer
-/// allocated on another card's GBM device with `EINVAL` when added as a framebuffer on this card's
-/// CRTC (`DRM_IOCTL_MODE_ADDFB2`).
-fn allocator_card_node<N: Copy>(_render_node: Option<N>, _is_primary: bool, card_node: N) -> N {
-    card_node
+/// Cards with their own render node render directly on it. Display-only cards (`None`, e.g.
+/// `apple-drm` paired with `asahi` AGX) have no node registered in `GpuManager`, so they fall
+/// back to `primary_render_node` while their GBM allocator remains card-local.
+fn scanout_renderer_node<N: Copy>(render_node: Option<N>, primary_render_node: N) -> N {
+    render_node.unwrap_or(primary_render_node)
 }
 
 /// Filters EGL `dmabuf_render_formats()` for a DRM connector's scanout compositor.
@@ -2557,7 +2550,7 @@ fn render_single_drm_surface(
         return None;
     }
     let frame_start = std::time::Instant::now();
-    let target_render_node = device.render_node.unwrap_or(node);
+    let target_render_node = scanout_renderer_node(device.render_node, tty.primary_render_node);
     let surface = device.surfaces.get_mut(&crtc)?;
     let out_name = surface.output.name();
     if state.output_power_state.is_output_off(&out_name) || !state.is_output_enabled(&out_name) {
@@ -3397,18 +3390,13 @@ mod tests {
         assert_eq!(reg.unregister_card(DGPU_CARD), Some(DGPU_RENDER));
     }
 
-    /// A device's scanout buffers must always be allocated on the card that owns the CRTC.
-    /// Even when a card has a distinct render node id (e.g. `card0` vs `renderD129`), returning
-    /// the card node ensures `explicit_render_gbm` is never borrowed across GPUs (`EINVAL` from
-    /// `DRM_IOCTL_MODE_ADDFB2`).
+    /// Cards with their own render node render on themselves (hybrid Intel+NVIDIA); display-only
+    /// cards (`render_node == None`, e.g. `apple-drm`) fall back to the registered
+    /// `primary_render_node` so `GpuManager` never looks up an unregistered card node.
     #[test]
-    fn allocator_matches_the_cards_own_render_node() {
-        // A card with its own render node (even with a distinct render dev id) stays on itself.
-        assert_eq!(allocator_card_node(Some(129_u32), false, 0_u32), 0_u32);
-        // A display-only primary has no render node; its own card device is all that exists.
-        assert_eq!(allocator_card_node(None::<u32>, true, 9_u32), 9_u32);
-        // A display-only secondary (Apple Silicon companion) must also stay on itself.
-        assert_eq!(allocator_card_node(None::<u32>, false, 9_u32), 9_u32);
+    fn scanout_renderer_node_prefers_card_render_node_and_falls_back_to_primary() {
+        assert_eq!(scanout_renderer_node(Some(129_u32), 128_u32), 129_u32);
+        assert_eq!(scanout_renderer_node(None::<u32>, 128_u32), 128_u32);
     }
 
     #[test]

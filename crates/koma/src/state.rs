@@ -816,9 +816,10 @@ pub struct KomaState {
     pub display_handle: DisplayHandle,
     pub loop_signal: LoopSignal,
     pub loop_handle: Option<LoopHandle<'static, Self>>,
-    pub trampoline_timer_token: Option<RegistrationToken>,
-    /// One-shot timer driving repeat-while-held keybinds (`komawm/koma#76`).
-    pub keybind_repeat_timer_token: Option<RegistrationToken>,
+    pub trampoline_timer_gen: u64,
+    /// Generation counter invalidating stale repeat-while-held keybind timers (`komawm/koma#76`)
+    /// without calling `LoopHandle::remove` inside the dispatch cycle.
+    pub keybind_repeat_timer_gen: u64,
     pub socket_name: OsString,
     pub instance_signature: Option<String>,
     /// `$XDG_RUNTIME_DIR/koma/<instance_signature>`, owner of the admin socket and the
@@ -1136,8 +1137,8 @@ impl KomaState {
             display_handle,
             loop_signal,
             loop_handle: Some(loop_handle),
-            trampoline_timer_token: None,
-            keybind_repeat_timer_token: None,
+            trampoline_timer_gen: 0,
+            keybind_repeat_timer_gen: 0,
             socket_name,
             instance_signature: None,
             instance_runtime_dir: None,
@@ -5463,11 +5464,7 @@ impl KomaState {
     }
 
     fn drop_keybind_repeat_timer(&mut self, reason: &'static str, bind_id: BindHandleId) {
-        if let Some(token) = self.keybind_repeat_timer_token.take()
-            && let Some(handle) = &self.loop_handle
-        {
-            handle.remove(token);
-        }
+        self.keybind_repeat_timer_gen = self.keybind_repeat_timer_gen.wrapping_add(1);
         tracing::debug!(reason, ?bind_id, "cancelled keybind repeat");
     }
 

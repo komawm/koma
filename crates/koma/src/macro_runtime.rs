@@ -3,10 +3,7 @@
 
 use std::{process::Command, sync::Arc, time::Duration};
 
-use calloop::{
-    RegistrationToken,
-    timer::{TimeoutAction, Timer},
-};
+use calloop::timer::{TimeoutAction, Timer};
 use koma_lua::{HostBridge, phodopus_bridge::QueuedHostAction, schema::LuaKinematicsInput};
 use koma_model::{
     AnchorPoint, HandPathModulation, LogicalPoint, LogicalRect, PathSplineKind, PointerPathTrack,
@@ -68,7 +65,12 @@ const TERMINAL_APP_IDS: &[&str] = &[
 pub struct WorkspaceDamageTracker {
     pub last_commit_ms: u64,
     pub dirty_unsettled: bool,
-    pub settle_timer_token: Option<RegistrationToken>,
+    /// `true` while a single coalesced settle timer is armed for this workspace.
+    ///
+    /// Re-arming via `LoopHandle::remove` + `insert_source` on every surface commit triggers
+    /// `calloop::loop_logic` "Received an event for non-existent source" warnings when a timer
+    /// expires in the same dispatch cycle that removes it.
+    pub settle_timer_armed: bool,
 }
 
 /// In-flight smooth `vSeat` pointer trajectory (`minimum_jerk`, `bezier`, or 2D damped Hooke `spring`)
@@ -158,51 +160,53 @@ pub fn notify_workspace_surface_damage(state: &mut KomaState, ws_id: &WorkspaceI
         .unwrap_or(DEFAULT_SETTLE_QUIET_MS)
         .max(10);
 
-    let prev_token = {
+    let needs_arm = {
         let tracker = state.damage_trackers.entry(ws_id.clone()).or_default();
         tracker.last_commit_ms = now_ms;
         tracker.dirty_unsettled = true;
-        tracker.settle_timer_token.take()
+        if tracker.settle_timer_armed {
+            false
+        } else {
+            tracker.settle_timer_armed = true;
+            true
+        }
     };
 
-    if let Some(loop_handle) = state.loop_handle.clone() {
-        if let Some(tok) = prev_token {
-            loop_handle.remove(tok);
-        }
+    if needs_arm && let Some(loop_handle) = state.loop_handle.clone() {
         let ws_target = ws_id.clone();
-        match loop_handle.insert_source(
+        if let Err(err) = loop_handle.insert_source(
             Timer::from_duration(Duration::from_millis(quiet_ms)),
-            move |_, _, state| {
-                on_damage_quiet_timer_fired(state, &ws_target, quiet_ms);
-                TimeoutAction::Drop
-            },
+            move |_, _, state| on_damage_quiet_timer_fired(state, &ws_target, quiet_ms),
         ) {
-            Ok(new_tok) => {
-                if let Some(tracker) = state.damage_trackers.get_mut(ws_id) {
-                    tracker.settle_timer_token = Some(new_tok);
-                }
+            if let Some(tracker) = state.damage_trackers.get_mut(ws_id) {
+                tracker.settle_timer_armed = false;
             }
-            Err(err) => warn!(%ws_id, "failed arming damage-settle timer: {err}"),
+            warn!(%ws_id, "failed arming damage-settle timer: {err}");
         }
     }
 }
 
-fn on_damage_quiet_timer_fired(state: &mut KomaState, ws_id: &WorkspaceId, quiet_ms: u64) {
+fn on_damage_quiet_timer_fired(
+    state: &mut KomaState,
+    ws_id: &WorkspaceId,
+    quiet_ms: u64,
+) -> TimeoutAction {
     let now_ms = state.elapsed_ms();
-    let settled = if let Some(tracker) = state.damage_trackers.get_mut(ws_id) {
-        tracker.settle_timer_token = None;
-        if now_ms.saturating_sub(tracker.last_commit_ms) >= quiet_ms {
+    let remaining_ms = if let Some(tracker) = state.damage_trackers.get_mut(ws_id) {
+        let elapsed = now_ms.saturating_sub(tracker.last_commit_ms);
+        if elapsed >= quiet_ms {
+            tracker.settle_timer_armed = false;
             tracker.dirty_unsettled = false;
-            true
+            None
         } else {
-            false
+            Some(quiet_ms.saturating_sub(elapsed).max(1))
         }
     } else {
-        true
+        None
     };
 
-    if !settled {
-        return;
+    if let Some(delay_ms) = remaining_ms {
+        return TimeoutAction::ToDuration(Duration::from_millis(delay_ms));
     }
 
     if let Some(epoch) = state.workspaces.get(ws_id).map(|ws| ws.lease.epoch()) {
@@ -216,6 +220,7 @@ fn on_damage_quiet_timer_fired(state: &mut KomaState, ws_id: &WorkspaceId, quiet
 
     // Wake any `Phodopus` macro coroutine parked on `PendingHostOp::WaitDamageSettle` for `ws_id`!
     drive_macro_tick(state, std::slice::from_ref(ws_id));
+    TimeoutAction::Drop
 }
 
 /// Executes one full non-blocking cycle of the macro runtime:
@@ -1111,9 +1116,8 @@ pub fn rearm_trampoline_timer(state: &mut KomaState) {
     let Some(loop_handle) = state.loop_handle.clone() else {
         return;
     };
-    if let Some(prev) = state.trampoline_timer_token.take() {
-        loop_handle.remove(prev);
-    }
+    state.trampoline_timer_gen = state.trampoline_timer_gen.wrapping_add(1);
+    let generation = state.trampoline_timer_gen;
 
     let now_ms = state.elapsed_ms();
     let mut earliest = state.lua_sandbox.next_wakeup_deadline_ms();
@@ -1135,16 +1139,16 @@ pub fn rearm_trampoline_timer(state: &mut KomaState) {
         return;
     };
     let delay_ms = deadline_ms.saturating_sub(now_ms);
-    match loop_handle.insert_source(
+    if let Err(err) = loop_handle.insert_source(
         Timer::from_duration(Duration::from_millis(delay_ms)),
-        |_, _, state| {
-            state.trampoline_timer_token = None;
-            drive_macro_tick(state, &[]);
+        move |_, _, state| {
+            if state.trampoline_timer_gen == generation {
+                drive_macro_tick(state, &[]);
+            }
             TimeoutAction::Drop
         },
     ) {
-        Ok(tok) => state.trampoline_timer_token = Some(tok),
-        Err(err) => warn!("failed arming calloop trampoline timer: {err}"),
+        warn!("failed arming calloop trampoline timer: {err}");
     }
 }
 
@@ -1997,5 +2001,39 @@ mod tests {
                 "missing evdev mapping for modifier token {token}"
             );
         }
+    }
+
+    #[test]
+    fn damage_settle_timer_coalesces_repeated_commits_without_remove() {
+        let (_event_loop, _display, mut state) = crate::state::tests::make_headless_test_state();
+        let ws_id = state.active_ws_id.clone();
+
+        notify_workspace_surface_damage(&mut state, &ws_id);
+        let first_commit_ms = state.damage_trackers[&ws_id].last_commit_ms;
+        assert!(state.damage_trackers[&ws_id].settle_timer_armed);
+        assert!(state.damage_trackers[&ws_id].dirty_unsettled);
+
+        notify_workspace_surface_damage(&mut state, &ws_id);
+        assert!(state.damage_trackers[&ws_id].settle_timer_armed);
+        assert!(state.damage_trackers[&ws_id].last_commit_ms >= first_commit_ms);
+
+        // Firing while `last_commit_ms` is still within `quiet_ms` reschedules in place instead of
+        // clearing `settle_timer_armed` or emitting a premature settle.
+        let now_ms = state.elapsed_ms();
+        state
+            .damage_trackers
+            .get_mut(&ws_id)
+            .unwrap()
+            .last_commit_ms = now_ms;
+        let action = on_damage_quiet_timer_fired(&mut state, &ws_id, DEFAULT_SETTLE_QUIET_MS);
+        assert!(matches!(action, TimeoutAction::ToDuration(_)));
+        assert!(state.damage_trackers[&ws_id].settle_timer_armed);
+        assert!(state.damage_trackers[&ws_id].dirty_unsettled);
+
+        // Once quiet period has elapsed, timer drops cleanly and marks workspace settled.
+        let action = on_damage_quiet_timer_fired(&mut state, &ws_id, 0);
+        assert!(matches!(action, TimeoutAction::Drop));
+        assert!(!state.damage_trackers[&ws_id].settle_timer_armed);
+        assert!(!state.damage_trackers[&ws_id].dirty_unsettled);
     }
 }

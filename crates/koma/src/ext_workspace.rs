@@ -758,6 +758,32 @@ mod tests {
     }
 
     #[test]
+    fn capture_frame_slot_key_never_marks_physical_workspace_hidden() {
+        let (_event_loop, _display, mut state) = make_headless_test_state();
+        let ws2 = state.ensure_workspace_by_name_or_id("2");
+        state.workspaces.get_mut(&ws2).expect("ws2").persistent = true;
+
+        // Inserting under `capture_surface_slot_key` (as `capture.frame` / `Mod+Tab` overview does)
+        // must not flip `ws2` into a headless `Hidden` workspace.
+        let slot_key = crate::ipc_server::capture_surface_slot_key(&ws2);
+        assert_ne!(slot_key, ws2);
+        state
+            .offscreen_surfaces
+            .insert(slot_key, LazyOffscreenSurface::new(1920, 1080, 1.0));
+
+        let snapshot = capture_snapshot(&state);
+        let ws2_state = snapshot
+            .iter()
+            .find(|entry| entry.ws_id == ws2)
+            .map(|entry| entry.state)
+            .expect("ws2 present in snapshot");
+        assert!(
+            !ws2_state.contains(WorkspaceStateBit::Hidden),
+            "capture.frame FBO slot must not hide a physical workspace in ext-workspace-v1"
+        );
+    }
+
+    #[test]
     fn encode_coordinates_uses_native_u32_words() {
         assert_eq!(
             encode_coordinates(&[3, 7]),
