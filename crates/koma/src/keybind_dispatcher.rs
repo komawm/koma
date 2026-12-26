@@ -2837,11 +2837,19 @@ pub fn execute_action_descriptor(
         }
 
         ActionDescriptor::WorkspaceFocusNext => {
-            cycle_workspace_focus(state, true);
+            cycle_workspace_focus(state, true, false);
         }
 
         ActionDescriptor::WorkspaceFocusPrev => {
-            cycle_workspace_focus(state, false);
+            cycle_workspace_focus(state, false, false);
+        }
+
+        ActionDescriptor::WorkspaceFocusNextOnMonitor => {
+            cycle_workspace_focus(state, true, true);
+        }
+
+        ActionDescriptor::WorkspaceFocusPrevOnMonitor => {
+            cycle_workspace_focus(state, false, true);
         }
 
         ActionDescriptor::WindowFocus(win_slot) => {
@@ -2982,8 +2990,8 @@ pub fn execute_action_descriptor(
     }
 }
 
-fn cycle_workspace_focus(state: &mut KomaState, forward: bool) {
-    let ids: Vec<WorkspaceId> = state
+fn cycle_workspace_focus(state: &mut KomaState, forward: bool, on_current_monitor: bool) {
+    let all_physical: Vec<WorkspaceId> = state
         .ordered_workspace_ids()
         .into_iter()
         .filter(|id| {
@@ -2992,6 +3000,28 @@ fn cycle_workspace_focus(state: &mut KomaState, forward: bool) {
             })
         })
         .collect();
+    let ids = if on_current_monitor && let Some(cur_out) = state.focused_output_name() {
+        let on_mon: Vec<WorkspaceId> = all_physical
+            .iter()
+            .filter(|id| {
+                let displayed_here = state.output_workspaces.get(&cur_out) == Some(*id);
+                let bound_here = state
+                    .workspaces
+                    .get(*id)
+                    .and_then(|ws| ws.bound_output.as_ref())
+                    .is_some_and(|b| b.as_str() == cur_out);
+                displayed_here || bound_here
+            })
+            .cloned()
+            .collect();
+        if on_mon.len() > 1 {
+            on_mon
+        } else {
+            all_physical
+        }
+    } else {
+        all_physical
+    };
     if ids.len() <= 1 {
         return;
     }
@@ -3728,5 +3758,53 @@ mod tests {
             .expect("compile");
         assert!(table.binds.iter().any(|b| b.id == BindHandleId(951)));
         assert!(!table.binds.iter().any(|b| b.id == BindHandleId(950)));
+    }
+
+    #[test]
+    fn cycle_workspace_on_monitor_stays_on_focused_outputs_workspaces() {
+        let (_el, _disp, mut state) = crate::state::tests::make_headless_test_state();
+        let edp = crate::state::tests::test_output("eDP-1");
+        let hdmi = crate::state::tests::test_output("HDMI-A-1");
+        state.test_outputs = vec![edp.clone(), hdmi.clone()];
+        state.register_or_update_output(
+            &edp,
+            Some((0, 0)),
+            koma_model::SafeAreaInsets::default(),
+            true,
+        );
+        state.register_or_update_output(
+            &hdmi,
+            Some((1920, 0)),
+            koma_model::SafeAreaInsets::default(),
+            true,
+        );
+
+        let ws1 = state.active_workspace_for_output("eDP-1");
+        let ws2 = state.active_workspace_for_output("HDMI-A-1");
+        let ws3 = state.ensure_workspace_by_name_or_id("3");
+        let ws4 = state.ensure_workspace_by_name_or_id("4");
+        state.workspaces.get_mut(&ws1).unwrap().bound_output =
+            Some(koma_proto::OutputId::new("eDP-1"));
+        state.workspaces.get_mut(&ws2).unwrap().bound_output =
+            Some(koma_proto::OutputId::new("HDMI-A-1"));
+        state.workspaces.get_mut(&ws3).unwrap().bound_output =
+            Some(koma_proto::OutputId::new("eDP-1"));
+        state.workspaces.get_mut(&ws4).unwrap().bound_output =
+            Some(koma_proto::OutputId::new("HDMI-A-1"));
+
+        assert!(state.focus_output("eDP-1"));
+        cycle_workspace_focus(&mut state, true, true);
+        assert_eq!(state.focused_output_name().as_deref(), Some("eDP-1"));
+        assert_eq!(state.active_ws_id, ws3);
+
+        cycle_workspace_focus(&mut state, true, true);
+        assert_eq!(state.focused_output_name().as_deref(), Some("eDP-1"));
+        assert_eq!(state.active_ws_id, ws1);
+
+        // HDMI-A-1 cycles only between ws2 and ws4.
+        assert!(state.focus_output("HDMI-A-1"));
+        cycle_workspace_focus(&mut state, true, true);
+        assert_eq!(state.focused_output_name().as_deref(), Some("HDMI-A-1"));
+        assert_eq!(state.active_ws_id, ws4);
     }
 }

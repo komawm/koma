@@ -253,30 +253,73 @@ const ROOT_SUBS: &[Cmd] = &[
     },
     Cmd {
         name: "ws",
-        desc: "Workspace navigation (focus)",
+        desc: "Workspace navigation and monitor placement",
+        opts: &[],
+        subs: &[
+            Cmd {
+                name: "focus",
+                desc: "Focus an existing workspace by id or name",
+                opts: &[Opt {
+                    long: "on-current-output",
+                    short: None,
+                    takes_value: false,
+                    desc: "Pull the workspace onto the focused output",
+                }],
+                subs: &[],
+            },
+            Cmd {
+                name: "move-to-output",
+                desc: "Move a workspace to another output and bind it there",
+                opts: &[],
+                subs: &[],
+            },
+            Cmd {
+                name: "swap-outputs",
+                desc: "Swap active workspaces between two outputs",
+                opts: &[],
+                subs: &[],
+            },
+        ],
+    },
+    Cmd {
+        name: "output",
+        desc: "Output/monitor navigation",
         opts: &[],
         subs: &[Cmd {
             name: "focus",
-            desc: "Focus an existing workspace by id or name",
+            desc: "Focus a connected output by name",
             opts: &[],
             subs: &[],
         }],
     },
     Cmd {
         name: "win",
-        desc: "Window actions (move to workspace)",
+        desc: "Window actions (move to workspace or output)",
         opts: &[],
-        subs: &[Cmd {
-            name: "move-to-workspace",
-            desc: "Move the focused workspace's active window to another workspace",
-            opts: &[Opt {
-                long: "follow",
-                short: None,
-                takes_value: false,
-                desc: "Follow the window to the destination workspace",
-            }],
-            subs: &[],
-        }],
+        subs: &[
+            Cmd {
+                name: "move-to-workspace",
+                desc: "Move the focused workspace's active window to another workspace",
+                opts: &[Opt {
+                    long: "follow",
+                    short: None,
+                    takes_value: false,
+                    desc: "Follow the window to the destination workspace",
+                }],
+                subs: &[],
+            },
+            Cmd {
+                name: "move-to-output",
+                desc: "Move the focused workspace's active window to another output",
+                opts: &[Opt {
+                    long: "follow",
+                    short: None,
+                    takes_value: false,
+                    desc: "Follow the window to the destination output",
+                }],
+                subs: &[],
+            },
+        ],
     },
     Cmd {
         name: "capture",

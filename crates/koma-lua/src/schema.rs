@@ -107,6 +107,10 @@ pub enum ActionDescriptor {
     WorkspaceMoveToMonitorDirection(String),
     WorkspaceFocusNext,
     WorkspaceFocusPrev,
+    /// Cycles through workspaces assigned to the currently focused monitor (`Hyprland` `m+1`).
+    WorkspaceFocusNextOnMonitor,
+    /// Cycles backwards through workspaces assigned to the currently focused monitor (`Hyprland` `m-1`).
+    WorkspaceFocusPrevOnMonitor,
     WorkspacePeek(String),
     WorkspaceSetLayout {
         workspace: Option<String>,
