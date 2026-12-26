@@ -60,6 +60,8 @@ impl BindRepeat {
             | ActionDescriptor::ScrollingSwitchPresetHeight { .. }
             | ActionDescriptor::WorkspaceFocusNext
             | ActionDescriptor::WorkspaceFocusPrev
+            | ActionDescriptor::WorkspaceFocusNextOnMonitor
+            | ActionDescriptor::WorkspaceFocusPrevOnMonitor
             | ActionDescriptor::DeckCycleNext
             | ActionDescriptor::DeckCyclePrev => Self::WhileHeld,
             _ => Self::Once,

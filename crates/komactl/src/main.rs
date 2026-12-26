@@ -79,8 +79,12 @@ fn usage_text() -> &'static str {
   komactl init [dir] [--force]
   komactl gen-types
   komactl inventory
-  komactl ws focus <ws_id|name>
+  komactl ws focus <ws_id|name> [--on-current-output]
+  komactl ws move-to-output <output> [ws_id|name]
+  komactl ws swap-outputs <output_a> [output_b]
+  komactl output focus <output>
   komactl win move-to-workspace <ws_id|name> [--follow]
+  komactl win move-to-output <output> [--follow]
   komactl token mint [label]
   komactl capture [ws_id] [out.rgba]
   komactl sandbox <run|create-jail|revoke-jail> [OPTIONS]
@@ -234,13 +238,61 @@ fn main() -> io::Result<()> {
                     eprintln!("komactl ws focus: missing <ws_id|name>");
                     process::exit(2);
                 };
+                let on_current_output = args.iter().skip(3).any(|arg| arg == "--on-current-output");
                 let mut client = AdminClient::connect()?;
-                let (val, _) = client.call_raw("ws.focus", json!({ "ws_id": target }))?;
+                let (val, _) = client.call_raw(
+                    "ws.focus",
+                    json!({ "ws_id": target, "on_current_output": on_current_output }),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            }
+            Some("move-to-output") => {
+                let Some(output) = args.get(2).cloned() else {
+                    eprintln!("komactl ws move-to-output: missing <output>");
+                    process::exit(2);
+                };
+                let mut params = json!({ "output": output });
+                if let Some(ws_id) = args.get(3) {
+                    params["ws_id"] = json!(ws_id);
+                }
+                let mut client = AdminClient::connect()?;
+                let (val, _) = client.call_raw("ws.move_to_output", params)?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            }
+            Some("swap-outputs") => {
+                let Some(output_a) = args.get(2).cloned() else {
+                    eprintln!("komactl ws swap-outputs: missing <output_a>");
+                    process::exit(2);
+                };
+                let mut params = json!({ "output_a": output_a });
+                if let Some(output_b) = args.get(3) {
+                    params["output_b"] = json!(output_b);
+                }
+                let mut client = AdminClient::connect()?;
+                let (val, _) = client.call_raw("ws.swap_outputs", params)?;
                 println!("{}", serde_json::to_string_pretty(&val).unwrap());
             }
             other => {
                 eprintln!(
-                    "komactl ws: unknown subcommand {:?} (expected: focus <ws_id|name>)",
+                    "komactl ws: unknown subcommand {:?} (expected: focus <ws_id|name> [--on-current-output] | move-to-output <output> [ws_id|name] | swap-outputs <output_a> [output_b])",
+                    other.unwrap_or("")
+                );
+                process::exit(2);
+            }
+        },
+        Some("output") => match args.get(1).map(String::as_str) {
+            Some("focus") => {
+                let Some(output) = args.get(2).cloned() else {
+                    eprintln!("komactl output focus: missing <output>");
+                    process::exit(2);
+                };
+                let mut client = AdminClient::connect()?;
+                let (val, _) = client.call_raw("output.focus", json!({ "output": output }))?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            }
+            other => {
+                eprintln!(
+                    "komactl output: unknown subcommand {:?} (expected: focus <output>)",
                     other.unwrap_or("")
                 );
                 process::exit(2);
@@ -260,9 +312,22 @@ fn main() -> io::Result<()> {
                 )?;
                 println!("{}", serde_json::to_string_pretty(&val).unwrap());
             }
+            Some("move-to-output") => {
+                let Some(output) = args.get(2).cloned() else {
+                    eprintln!("komactl win move-to-output: missing <output>");
+                    process::exit(2);
+                };
+                let follow = args.iter().skip(3).any(|arg| arg == "--follow");
+                let mut client = AdminClient::connect()?;
+                let (val, _) = client.call_raw(
+                    "win.move_to_output",
+                    json!({ "output": output, "follow": follow }),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            }
             other => {
                 eprintln!(
-                    "komactl win: unknown subcommand {:?} (expected: move-to-workspace <ws_id|name> [--follow])",
+                    "komactl win: unknown subcommand {:?} (expected: move-to-workspace <ws_id|name> [--follow] | move-to-output <output> [--follow])",
                     other.unwrap_or("")
                 );
                 process::exit(2);

@@ -642,7 +642,32 @@ impl TtyBackendState {
                     Some(&surface.model),
                     Some(&surface.serial_number),
                 );
+                let has_monitor_rule = spec.is_some();
                 if spec.is_some_and(|s| s.off) {
+                    let cur_mode = surface.output.current_mode().unwrap_or(Mode {
+                        size: (1920, 1080).into(),
+                        refresh: 60_000,
+                    });
+                    let cur_scale = surface.output.current_scale().fractional_scale();
+                    let cur_transform = surface.output.current_transform();
+                    let phys_transformed = cur_transform.transform_size(cur_mode.size);
+                    let lw = (f64::from(phys_transformed.w) / cur_scale)
+                        .round()
+                        .max(64.0) as u32;
+                    let lh = (f64::from(phys_transformed.h) / cur_scale)
+                        .round()
+                        .max(64.0) as u32;
+                    surface.redraw_state = SurfaceRedrawState::Idle;
+                    updated.push(HotReloadedMonitorUpdate {
+                        output: surface.output.clone(),
+                        logical_w: lw,
+                        logical_h: lh,
+                        scale: cur_scale,
+                        explicit_pos: spec.and_then(MonitorSpec::resolved_position),
+                        safe_area: spec.map(|s| s.safe_area).unwrap_or_default(),
+                        off: true,
+                        has_monitor_rule: true,
+                    });
                     continue;
                 }
                 let cur_mode = surface.output.current_mode();
@@ -733,6 +758,8 @@ impl TtyBackendState {
                     scale: new_scale,
                     explicit_pos,
                     safe_area,
+                    off: false,
+                    has_monitor_rule,
                 });
             }
         }
@@ -1566,6 +1593,8 @@ pub struct HotReloadedMonitorUpdate {
     pub scale: f64,
     pub explicit_pos: Option<(i32, i32)>,
     pub safe_area: koma_model::SafeAreaInsets,
+    pub off: bool,
+    pub has_monitor_rule: bool,
 }
 
 struct PrimaryGpuDiscovery {

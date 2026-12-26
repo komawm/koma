@@ -461,6 +461,12 @@ pub fn describe_action(action: &ActionDescriptor) -> String {
         }
         ActionDescriptor::WorkspaceFocusNext => "koma.act.workspace.focus_next()".to_owned(),
         ActionDescriptor::WorkspaceFocusPrev => "koma.act.workspace.focus_prev()".to_owned(),
+        ActionDescriptor::WorkspaceFocusNextOnMonitor => {
+            "koma.act.workspace.focus_next_on_monitor()".to_owned()
+        }
+        ActionDescriptor::WorkspaceFocusPrevOnMonitor => {
+            "koma.act.workspace.focus_prev_on_monitor()".to_owned()
+        }
         ActionDescriptor::WorkspacePeek(ws) => {
             format!("koma.act.workspace.peek({})", lua_quote(ws))
         }
@@ -603,6 +609,8 @@ pub fn group_for_action(action: &ActionDescriptor) -> &'static str {
         | ActionDescriptor::WorkspaceMoveToMonitorDirection(_)
         | ActionDescriptor::WorkspaceFocusNext
         | ActionDescriptor::WorkspaceFocusPrev
+        | ActionDescriptor::WorkspaceFocusNextOnMonitor
+        | ActionDescriptor::WorkspaceFocusPrevOnMonitor
         | ActionDescriptor::WorkspacePeek(_)
         | ActionDescriptor::WorkspaceSetLayout { .. }
         | ActionDescriptor::WindowMoveToMonitor(_)

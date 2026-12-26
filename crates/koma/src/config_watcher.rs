@@ -702,11 +702,41 @@ pub fn reload_from_lua_source(
             Vec::new()
         };
         for upd in updated {
-            state.set_output_safe_area(upd.output.name(), upd.safe_area);
-            if upd.explicit_pos.is_some() {
+            let out_name = upd.output.name();
+            state.set_output_safe_area(&out_name, upd.safe_area);
+            if upd.off {
+                state.output_layout.set_enabled(&out_name, false);
+                state.output_workspaces.remove(&out_name);
+                if state.focused_output_name.as_deref() == Some(out_name.as_str()) {
+                    state.focused_output_name = state
+                        .output_layout
+                        .enabled_entries()
+                        .next()
+                        .map(|e| e.name.clone());
+                    if let Some(ref next_name) = state.focused_output_name {
+                        state.active_ws_id = state.active_workspace_for_output(next_name);
+                    }
+                }
+                state.apply_output_layout_positions();
+                state.clamp_and_update_pointer_bounds();
+                state.focus_active_deck_window();
+                state.sync_foreign_toplevels();
+                crate::output_management::sync_output_manager(state);
+                crate::ext_workspace::sync_ext_workspaces(state);
+                continue;
+            }
+            if state
+                .output_layout
+                .entry(&out_name)
+                .is_some_and(|e| !e.enabled)
+            {
+                state.output_layout.set_enabled(&out_name, true);
+                let _ = state.ensure_initial_workspace_for_output(&upd.output);
+            }
+            if upd.has_monitor_rule {
                 state
                     .output_layout
-                    .set_explicit_position(&upd.output.name(), upd.explicit_pos);
+                    .set_explicit_position(&out_name, upd.explicit_pos);
                 state.apply_output_layout_positions();
             }
             state.handle_output_resized(&upd.output, upd.logical_w, upd.logical_h, upd.scale);

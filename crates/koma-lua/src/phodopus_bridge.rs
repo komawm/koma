@@ -2199,6 +2199,16 @@ fn build_act_namespace<'gc>(
     );
     ws_ns.set_field(
         ctx,
+        "focus_next_on_monitor",
+        unit_act(ctx, ActionDescriptor::WorkspaceFocusNextOnMonitor),
+    );
+    ws_ns.set_field(
+        ctx,
+        "focus_prev_on_monitor",
+        unit_act(ctx, ActionDescriptor::WorkspaceFocusPrevOnMonitor),
+    );
+    ws_ns.set_field(
+        ctx,
         "peek",
         Callback::from_fn(&ctx, |ctx, _, mut stack| {
             let ws: std::string::String = stack.consume(ctx)?;
