@@ -953,3 +953,191 @@ fn tablet_map_to_output_and_device_override_map_coordinates_to_target_output() {
         "pos={pos_fallback:?}"
     );
 }
+
+#[test]
+fn resolve_tablet_output_skips_disabled_outputs() {
+    let mut env = TabletEnv::new(true);
+    let hdmi = Output::new(
+        "HDMI-A-1".to_owned(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Test".to_owned(),
+            model: "External".to_owned(),
+            serial_number: "TEST-HDMI-DISABLED".to_owned(),
+        },
+    );
+    let hdmi_mode = Mode {
+        size: (1920, 1080).into(),
+        refresh: 60_000,
+    };
+    hdmi.change_current_state(
+        Some(hdmi_mode),
+        Some(Transform::Normal),
+        None,
+        Some((1920, 0).into()),
+    );
+    hdmi.set_preferred(hdmi_mode);
+    let _hdmi_global = hdmi.create_global::<KomaState>(&env.state.display_handle);
+    env.state.test_outputs.push(hdmi);
+
+    let lua_src = r#"
+        koma.input({
+            tablet = { map_to_output = "HDMI-A-1" },
+        })
+    "#;
+    crate::config_watcher::reload_from_lua_source(
+        &mut env.state,
+        std::path::Path::new("/tmp/init.lua"),
+        std::path::Path::new("/tmp"),
+        lua_src,
+        false,
+    )
+    .expect("apply tablet mapping");
+
+    // Disable HDMI-A-1 in output_layout while keeping the Output object connected.
+    env.state.output_layout.upsert_output(
+        "HDMI-A-1",
+        koma_model::OutputLayoutSpec {
+            logical_w: 1920,
+            logical_h: 1080,
+            scale: 1.0,
+            transform: koma_model::OutputTransform::Normal,
+            explicit_pos: Some((1920, 0)),
+            enabled: false,
+        },
+    );
+    let resolved = env
+        .state
+        .resolve_tablet_output("Test Tablet")
+        .expect("fallback enabled output");
+    assert_eq!(resolved.name(), "eDP-1");
+}
+
+#[test]
+fn clear_inputs_for_lock_ends_active_native_tablet_stroke() {
+    let mut env = TabletEnv::new(true);
+    let mgr = env.client.tablet_manager.as_ref().unwrap().clone();
+    let seat = env.client.seat.as_ref().unwrap().clone();
+    env.client.tablet_seat = Some(mgr.get_tablet_seat(&seat, &env.qh, ()));
+    env.pump();
+
+    let (_surf, pool, buf) = env.spawn_fullscreen_window("krita");
+    let dev = TestTabletDevice::default();
+    let desc = TabletDescriptor::from(&dev);
+    env.state.handle_tablet_device_added(&desc);
+
+    let mut prox_in = TestTabletEvent::new(dev.clone(), 0.5, 0.5, 10);
+    prox_in.proximity = ProximityState::In;
+    env.state
+        .handle_tablet_tool_proximity::<TestTabletBackend>(prox_in, true);
+    let mut tip_down = TestTabletEvent::new(dev.clone(), 0.5, 0.5, 20);
+    tip_down.tip = TabletToolTipState::Down;
+    env.state
+        .handle_tablet_tool_tip::<TestTabletBackend>(tip_down, true);
+    env.pump();
+    assert_eq!(env.client.proximity_out, 0);
+
+    env.state.clear_inputs_for_lock();
+    env.pump();
+    assert_eq!(
+        env.client.proximity_out, 1,
+        "clear_inputs_for_lock must send proximity_out to end active native stroke"
+    );
+
+    buf.destroy();
+    pool.destroy();
+}
+
+#[test]
+fn removing_idle_tablet_does_not_release_another_tablets_fallback_button() {
+    let mut env = TabletEnv::new(false);
+    let (_surf, pool, buf) = env.spawn_fullscreen_window("non-tablet-app");
+
+    let dev_a = TestTabletDevice {
+        name: "Tablet A".to_owned(),
+        usb_id: Some((0x056a, 0x037a)),
+    };
+    let dev_b = TestTabletDevice {
+        name: "Tablet B".to_owned(),
+        usb_id: Some((0x056a, 0x037b)),
+    };
+    let desc_a = TabletDescriptor::from(&dev_a);
+    let desc_b = TabletDescriptor::from(&dev_b);
+    env.state.handle_tablet_device_added(&desc_a);
+    env.state.handle_tablet_device_added(&desc_b);
+
+    let mut prox_a = TestTabletEvent::new(dev_a.clone(), 0.5, 0.5, 10);
+    prox_a.proximity = ProximityState::In;
+    env.state
+        .handle_tablet_tool_proximity::<TestTabletBackend>(prox_a, true);
+    let mut tip_a = TestTabletEvent::new(dev_a.clone(), 0.5, 0.5, 20);
+    tip_a.tip = TabletToolTipState::Down;
+    env.state
+        .handle_tablet_tool_tip::<TestTabletBackend>(tip_a, true);
+    env.pump();
+    assert!(env.client.pointer_buttons.contains(&(BTN_LEFT, 1)));
+
+    // Remove idle tablet B — tablet A's fallback BTN_LEFT must stay pressed.
+    env.state
+        .handle_tablet_device_removed(&desc_b, InputTime::from_millis(30), true);
+    env.pump();
+    assert!(
+        !env.client.pointer_buttons.contains(&(BTN_LEFT, 0)),
+        "removing idle tablet B must not release tablet A's BTN_LEFT"
+    );
+
+    // Removing tablet A must now release BTN_LEFT.
+    env.state
+        .handle_tablet_device_removed(&desc_a, InputTime::from_millis(40), true);
+    env.pump();
+    assert!(
+        env.client.pointer_buttons.contains(&(BTN_LEFT, 0)),
+        "removing owning tablet A must release BTN_LEFT"
+    );
+
+    buf.destroy();
+    pool.destroy();
+}
+
+#[test]
+fn native_grabbed_stroke_keeps_barrel_button_out_of_pointer_fallback() {
+    let mut env = TabletEnv::new(true);
+    let mgr = env.client.tablet_manager.as_ref().unwrap().clone();
+    let seat = env.client.seat.as_ref().unwrap().clone();
+    env.client.tablet_seat = Some(mgr.get_tablet_seat(&seat, &env.qh, ()));
+    env.pump();
+
+    let (_surf, pool, buf) = env.spawn_fullscreen_window("krita");
+    let dev = TestTabletDevice::default();
+    let desc = TabletDescriptor::from(&dev);
+    env.state.handle_tablet_device_added(&desc);
+
+    let mut prox_in = TestTabletEvent::new(dev.clone(), 0.5, 0.5, 10);
+    prox_in.proximity = ProximityState::In;
+    env.state
+        .handle_tablet_tool_proximity::<TestTabletBackend>(prox_in, true);
+    let mut tip_down = TestTabletEvent::new(dev.clone(), 0.5, 0.5, 20);
+    tip_down.tip = TabletToolTipState::Down;
+    env.state
+        .handle_tablet_tool_tip::<TestTabletBackend>(tip_down, true);
+
+    // Move shared pointer_location elsewhere (e.g. a physical mouse moved onto empty desktop).
+    env.state.pointer_location = smithay::utils::Point::from((1.0, 1.0));
+
+    let mut btn_down = TestTabletEvent::new(dev.clone(), 0.5, 0.5, 30);
+    btn_down.button = BTN_STYLUS;
+    btn_down.button_state = ButtonState::Pressed;
+    env.state
+        .handle_tablet_tool_button::<TestTabletBackend>(btn_down, true);
+    env.pump();
+
+    assert_eq!(env.client.tool_buttons, vec![(BTN_STYLUS, 1)]);
+    assert!(
+        env.client.pointer_buttons.is_empty(),
+        "grabbed native stroke must not emit fallback wl_pointer.button even if shared pointer_location moved"
+    );
+
+    buf.destroy();
+    pool.destroy();
+}

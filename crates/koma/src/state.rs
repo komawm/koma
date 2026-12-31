@@ -2678,6 +2678,7 @@ impl KomaState {
         if let Some(touch) = self.touch() {
             touch.cancel(self);
         }
+        self.clear_tablet_inputs_for_lock(now_input);
         self.with_keyboard_dispatch(|state, keyboard| {
             let serial = SERIAL_COUNTER.next_serial();
             keyboard.set_focus(state, None, serial);

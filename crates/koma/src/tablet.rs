@@ -1,13 +1,13 @@
 //! Drawing tablet (`zwp_tablet_manager_v2`) device lifecycle, output mapping,
 //! native tool event dispatch, and pointer fallback for non-tablet clients.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, ButtonState, Event as InputEventTrait, InputBackend, InputTime,
-        TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent,
-        TabletToolTipState,
+        TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent, TabletToolProximityEvent,
+        TabletToolTipEvent, TabletToolTipState,
     },
     input::tablet::{
         Tablet, TabletDescriptor, TabletSeatTrait as _,
@@ -26,12 +26,33 @@ pub(crate) const BTN_STYLUS3: u32 = 0x149;
 pub(crate) const BTN_STYLUS: u32 = 0x14b;
 pub(crate) const BTN_STYLUS2: u32 = 0x14c;
 
-/// Tracks emulated `wl_pointer` buttons pressed as a fallback for non-tablet clients so they
-/// are always released on tip up, button release, proximity out, or device removal.
+/// Per-tool fallback pointer button ownership, tagged with the tablet device that initiated it.
 #[derive(Debug, Default, Clone)]
-pub struct TabletPointerFallbackState {
+pub struct TabletToolFallback {
+    pub tablet: Option<TabletDescriptor>,
     pub tip_button_down: bool,
     pub emulated_buttons: BTreeSet<u32>,
+}
+
+/// Tracks emulated `wl_pointer` buttons pressed as a fallback for non-tablet clients per tool so
+/// releases are scoped to the owning device/tool and shared buttons are not released prematurely.
+#[derive(Debug, Default, Clone)]
+pub struct TabletPointerFallbackState {
+    pub tools: HashMap<TabletToolDescriptor, TabletToolFallback>,
+}
+
+impl TabletPointerFallbackState {
+    #[must_use]
+    pub fn tool_has_fallback_tip_down(&self, tool_desc: &TabletToolDescriptor) -> bool {
+        self.tools.get(tool_desc).is_some_and(|t| t.tip_button_down)
+    }
+
+    #[must_use]
+    fn any_tool_holds_button(&self, button: u32) -> bool {
+        self.tools.values().any(|t| {
+            (button == BTN_LEFT && t.tip_button_down) || t.emulated_buttons.contains(&button)
+        })
+    }
 }
 
 /// Maps a Linux stylus barrel button code to a fallback `wl_pointer` button code.
@@ -64,14 +85,13 @@ where
 }
 
 impl KomaState {
-    /// Resolves the target output for a drawing tablet or absolute pointer device:
+    /// Resolves the target enabled output for a drawing tablet or absolute pointer device:
     /// 1. Per-device `koma.device({ name = ..., map_to_output = ... })` (exact or ASCII-icase).
     /// 2. Global `koma.input({ tablet = { map_to_output = ... } })`.
-    /// 3. Fallback to focused output, primary output, or first connected output.
+    /// 3. Fallback to enabled focused output, primary output, or first connected enabled output.
     #[must_use]
     pub fn resolve_tablet_output(&self, dev_name: &str) -> Option<Output> {
         let reg = self.lua_sandbox.config_snapshot();
-        let outputs = self.all_outputs();
         let mapped_output_id = reg
             .devices
             .iter()
@@ -85,15 +105,20 @@ impl KomaState {
             .or(reg.input.tablet.map_to_output.as_ref());
 
         mapped_output_id
-            .and_then(|out_id| {
-                outputs
-                    .iter()
-                    .find(|o| o.name() == out_id.as_str())
-                    .cloned()
+            .and_then(|out_id| self.available_output(out_id.as_str()))
+            .or_else(|| {
+                self.focused_output()
+                    .filter(|o| self.available_output(&o.name()).is_some())
             })
-            .or_else(|| self.focused_output())
-            .or_else(|| self.primary_output())
-            .or_else(|| outputs.into_iter().next())
+            .or_else(|| {
+                self.primary_output()
+                    .filter(|o| self.available_output(&o.name()).is_some())
+            })
+            .or_else(|| {
+                self.all_outputs()
+                    .into_iter()
+                    .find(|o| self.available_output(&o.name()).is_some())
+            })
     }
 
     /// Maps an absolute position event (drawing tablet or absolute pointer) into global logical
@@ -119,7 +144,7 @@ impl KomaState {
             .add_wp_tablet(&self.display_handle, desc);
     }
 
-    /// Releases any held fallback pointer buttons and removes a graphics tablet from the host seat.
+    /// Releases fallback pointer buttons owned by `desc` and removes the tablet from the host seat.
     /// Clears all tools when the last tablet is removed.
     pub fn handle_tablet_device_removed(
         &mut self,
@@ -127,11 +152,31 @@ impl KomaState {
         time: InputTime,
         is_bare_metal_tty: bool,
     ) {
-        self.release_tablet_pointer_fallback_buttons(time, is_bare_metal_tty);
+        self.release_tablet_pointer_fallback_for_device(desc, time, is_bare_metal_tty);
         let tablet_seat = self.seat.tablet_seat();
         tablet_seat.remove_tablet(desc);
         if tablet_seat.count_tablets() == 0 {
             tablet_seat.clear_tools();
+        }
+    }
+
+    /// Terminates active native tablet grabs and drops fallback bookkeeping on session lock so
+    /// pre-lock clients never keep receiving pen motion/axis data after locking.
+    pub fn clear_tablet_inputs_for_lock(&mut self, time: InputTime) {
+        self.tablet_pointer_fallback.tools.clear();
+        let tools: Vec<TabletToolHandle<Self>> =
+            self.seat.tablet_seat().get_tools().into_values().collect();
+        for tool in tools {
+            if tool.current_tablet().is_some() {
+                tool.proximity_out(
+                    self,
+                    &tool::ProximityOutEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+                tool.frame(self, time);
+            }
         }
     }
 
@@ -148,13 +193,51 @@ impl KomaState {
             .is_some_and(|client| tool.client_tools(&client).next().is_some())
     }
 
-    /// Releases all emulated `wl_pointer` buttons currently held by the tablet fallback state.
-    pub fn release_tablet_pointer_fallback_buttons(
+    /// Releases a single fallback pointer button on `tool_desc`, emitting `Released` to the
+    /// pointer only when no other tool still holds that same button.
+    fn release_fallback_button_for_tool(
         &mut self,
+        tool_desc: &TabletToolDescriptor,
+        button: u32,
         time: InputTime,
         is_bare_metal_tty: bool,
     ) {
-        if std::mem::take(&mut self.tablet_pointer_fallback.tip_button_down) {
+        let removed = if let Some(entry) = self.tablet_pointer_fallback.tools.get_mut(tool_desc) {
+            let was_held = if button == BTN_LEFT {
+                std::mem::take(&mut entry.tip_button_down)
+            } else {
+                entry.emulated_buttons.remove(&button)
+            };
+            if !entry.tip_button_down && entry.emulated_buttons.is_empty() {
+                self.tablet_pointer_fallback.tools.remove(tool_desc);
+            }
+            was_held
+        } else {
+            false
+        };
+
+        if removed && !self.tablet_pointer_fallback.any_tool_holds_button(button) {
+            crate::keybind_dispatcher::process_pointer_button_event(
+                self,
+                button,
+                ButtonState::Released,
+                time,
+                is_bare_metal_tty,
+            );
+        }
+    }
+
+    /// Releases all emulated `wl_pointer` buttons owned by `tool_desc`.
+    pub fn release_tablet_pointer_fallback_for_tool(
+        &mut self,
+        tool_desc: &TabletToolDescriptor,
+        time: InputTime,
+        is_bare_metal_tty: bool,
+    ) {
+        let Some(entry) = self.tablet_pointer_fallback.tools.remove(tool_desc) else {
+            return;
+        };
+        if entry.tip_button_down && !self.tablet_pointer_fallback.any_tool_holds_button(BTN_LEFT) {
             crate::keybind_dispatcher::process_pointer_button_event(
                 self,
                 BTN_LEFT,
@@ -163,17 +246,49 @@ impl KomaState {
                 is_bare_metal_tty,
             );
         }
-        let buttons: Vec<u32> = std::mem::take(&mut self.tablet_pointer_fallback.emulated_buttons)
-            .into_iter()
+        for btn in entry.emulated_buttons {
+            if !self.tablet_pointer_fallback.any_tool_holds_button(btn) {
+                crate::keybind_dispatcher::process_pointer_button_event(
+                    self,
+                    btn,
+                    ButtonState::Released,
+                    time,
+                    is_bare_metal_tty,
+                );
+            }
+        }
+    }
+
+    /// Releases all emulated `wl_pointer` buttons owned by tools on `tablet_desc`.
+    pub fn release_tablet_pointer_fallback_for_device(
+        &mut self,
+        tablet_desc: &TabletDescriptor,
+        time: InputTime,
+        is_bare_metal_tty: bool,
+    ) {
+        let owned_tools: Vec<TabletToolDescriptor> = self
+            .tablet_pointer_fallback
+            .tools
+            .iter()
+            .filter(|(_, entry)| entry.tablet.as_ref() == Some(tablet_desc))
+            .map(|(tool_desc, _)| tool_desc.clone())
             .collect();
-        for btn in buttons {
-            crate::keybind_dispatcher::process_pointer_button_event(
-                self,
-                btn,
-                ButtonState::Released,
-                time,
-                is_bare_metal_tty,
-            );
+        for tool_desc in owned_tools {
+            self.release_tablet_pointer_fallback_for_tool(&tool_desc, time, is_bare_metal_tty);
+        }
+    }
+
+    /// Releases all emulated `wl_pointer` buttons across all tablet tools (e.g. before opening
+    /// the keybind overlay scrim so releases still reach clients).
+    pub fn release_all_tablet_pointer_fallback_buttons(
+        &mut self,
+        time: InputTime,
+        is_bare_metal_tty: bool,
+    ) {
+        let all_tools: Vec<TabletToolDescriptor> =
+            self.tablet_pointer_fallback.tools.keys().cloned().collect();
+        for tool_desc in all_tools {
+            self.release_tablet_pointer_fallback_for_tool(&tool_desc, time, is_bare_metal_tty);
         }
     }
 
@@ -205,17 +320,42 @@ impl KomaState {
         tool: &TabletToolHandle<Self>,
         time: InputTime,
     ) {
-        if self.tablet_pointer_fallback.tip_button_down
-            || !self.surface_supports_tablet_tool(under, tool)
+        // 1. Active fallback tip drag always routes to `wl_pointer`.
+        if self
+            .tablet_pointer_fallback
+            .tool_has_fallback_tip_down(tool.descriptor())
         {
             self.handle_pointer_absolute_motion(pos, time);
             return;
         }
 
+        // 2. Active native tablet grab (`DownGrab`): move cursor only; do not steal hover focus
+        //    or route motion through `wl_pointer` while the stroke is grabbed on its target.
+        if tool.is_grabbed() {
+            self.pointer_location = self.clamp_pointer_to_outputs(pos);
+            self.queue_redraw();
+            return;
+        }
+
+        // 3. Hovering over a non-tablet surface falls back to `wl_pointer`.
+        if !self.surface_supports_tablet_tool(under, tool) {
+            self.handle_pointer_absolute_motion(pos, time);
+            return;
+        }
+
+        // 4. Ungrabbed hover over a tablet-aware surface.
         let clamped = self.clamp_pointer_to_outputs(pos);
         self.pointer_location = clamped;
 
-        if !self.is_locked_or_abandoned() && !tool.is_grabbed() {
+        if !self.is_locked_or_abandoned() {
+            if let Some(new_output) = self.output_at_point(clamped) {
+                let new_name = new_output.name();
+                if self.focused_output_name.as_deref() != Some(new_name.as_str()) {
+                    self.focused_output_name = Some(new_name.clone());
+                    self.active_ws_id = self.active_workspace_for_output(&new_name);
+                }
+            }
+
             let needs_pointer_clear = self
                 .pointer_handle()
                 .is_some_and(|p| p.current_focus().is_some() && !p.is_grabbed());
@@ -318,8 +458,8 @@ impl KomaState {
                 self.pointer_location = self.clamp_pointer_to_outputs(pos);
             }
             if matches!(event.state(), smithay::backend::input::ProximityState::Out) {
-                self.release_tablet_pointer_fallback_buttons(time, is_bare_metal_tty);
-                if let Some(tool) = self.seat.tablet_seat().get_tool(&event.tool())
+                let tool_desc = event.tool();
+                if let Some(tool) = self.seat.tablet_seat().get_tool(&tool_desc)
                     && tool.current_tablet().is_some()
                 {
                     tool.proximity_out(self, &tool::ProximityOutEvent { serial, time });
@@ -353,8 +493,9 @@ impl KomaState {
                 self.sync_tablet_cursor_and_pointer(pos, &under, &tool, time);
             }
             smithay::backend::input::ProximityState::Out => {
-                self.release_tablet_pointer_fallback_buttons(time, is_bare_metal_tty);
-                if let Some(tool) = self.seat.tablet_seat().get_tool(&event.tool())
+                let tool_desc = event.tool();
+                self.release_tablet_pointer_fallback_for_tool(&tool_desc, time, is_bare_metal_tty);
+                if let Some(tool) = self.seat.tablet_seat().get_tool(&tool_desc)
                     && tool.current_tablet().is_some()
                 {
                     tool.proximity_out(self, &tool::ProximityOutEvent { serial, time });
@@ -390,12 +531,17 @@ impl KomaState {
         self.notify_user_activity();
         let time = event.time();
         let serial = SERIAL_COUNTER.next_serial();
+        let tool_desc = event.tool();
 
         if self.keybind_overlay_is_open() && !self.is_locked_or_abandoned() {
             if event.tip_state() == TabletToolTipState::Down {
                 self.dismiss_keybind_overlay();
-            } else {
-                self.release_tablet_pointer_fallback_buttons(time, is_bare_metal_tty);
+            } else if let Some(tool) = self.seat.tablet_seat().get_tool(&tool_desc)
+                && tool.current_tablet().is_some()
+                && tool.is_grabbed()
+            {
+                tool.up(self, &tool::UpEvent { serial, time });
+                tool.frame(self, time);
             }
             return;
         }
@@ -404,7 +550,7 @@ impl KomaState {
             TabletToolTipState::Down => {
                 // Deliver updated coordinates/pressure/tilt before `down`.
                 self.update_tablet_tool::<B, _>(&event, false, is_bare_metal_tty);
-                let Some(tool) = self.seat.tablet_seat().get_tool(&event.tool()) else {
+                let Some(tool) = self.seat.tablet_seat().get_tool(&tool_desc) else {
                     return;
                 };
                 let pos = self
@@ -420,7 +566,13 @@ impl KomaState {
                 } else {
                     tool.down(self, &tool::DownEvent { serial, time });
                     tool.frame(self, time);
-                    self.tablet_pointer_fallback.tip_button_down = true;
+                    let entry = self
+                        .tablet_pointer_fallback
+                        .tools
+                        .entry(tool_desc)
+                        .or_default();
+                    entry.tablet = Some(TabletDescriptor::from(&event.device()));
+                    entry.tip_button_down = true;
                     crate::keybind_dispatcher::process_pointer_button_event(
                         self,
                         BTN_LEFT,
@@ -432,23 +584,20 @@ impl KomaState {
                 self.queue_redraw();
             }
             TabletToolTipState::Up => {
-                let tool = self.seat.tablet_seat().get_tool(&event.tool());
-                if let Some(tool) = tool.as_ref()
+                if let Some(tool) = self.seat.tablet_seat().get_tool(&tool_desc)
                     && tool.current_tablet().is_some()
+                    && tool.is_grabbed()
                 {
                     tool.up(self, &tool::UpEvent { serial, time });
                 }
-                if std::mem::take(&mut self.tablet_pointer_fallback.tip_button_down) {
-                    crate::keybind_dispatcher::process_pointer_button_event(
-                        self,
-                        BTN_LEFT,
-                        ButtonState::Released,
-                        time,
-                        is_bare_metal_tty,
-                    );
-                }
+                self.release_fallback_button_for_tool(
+                    &tool_desc,
+                    BTN_LEFT,
+                    time,
+                    is_bare_metal_tty,
+                );
                 self.update_tablet_tool::<B, _>(&event, false, is_bare_metal_tty);
-                if let Some(tool) = self.seat.tablet_seat().get_tool(&event.tool()) {
+                if let Some(tool) = self.seat.tablet_seat().get_tool(&tool_desc) {
                     tool.frame(self, time);
                 }
                 self.queue_redraw();
@@ -470,28 +619,30 @@ impl KomaState {
         let button = event.button();
         let btn_state = event.button_state();
         let time = event.time();
+        let tool_desc = event.tool();
         let fallback_btn = map_stylus_button_to_pointer(button);
 
         if self.keybind_overlay_is_open() && !self.is_locked_or_abandoned() {
             if btn_state == ButtonState::Released
-                && let Some(ptr_btn) = fallback_btn
-                && self
-                    .tablet_pointer_fallback
-                    .emulated_buttons
-                    .remove(&ptr_btn)
+                && let Some(tool) = self.seat.tablet_seat().get_tool(&tool_desc)
+                && tool.current_tablet().is_some()
             {
-                crate::keybind_dispatcher::process_pointer_button_event(
+                let serial = SERIAL_COUNTER.next_serial();
+                tool.button(
                     self,
-                    ptr_btn,
-                    ButtonState::Released,
-                    time,
-                    is_bare_metal_tty,
+                    &tool::ButtonEvent {
+                        serial,
+                        button,
+                        state: btn_state,
+                        time,
+                    },
                 );
+                tool.frame(self, time);
             }
             return;
         }
 
-        if let Some(tool) = self.seat.tablet_seat().get_tool(&event.tool()) {
+        if let Some(tool) = self.seat.tablet_seat().get_tool(&tool_desc) {
             let serial = SERIAL_COUNTER.next_serial();
             tool.button(
                 self,
@@ -506,13 +657,22 @@ impl KomaState {
 
             match btn_state {
                 ButtonState::Pressed => {
-                    let under = self.surface_under(self.pointer_location);
-                    if !self.surface_supports_tablet_tool(&under, &tool)
+                    let target = if tool.is_grabbed() {
+                        tool.grab_start_data().and_then(|d| d.focus)
+                    } else {
+                        tool.current_location()
+                            .and_then(|loc| self.surface_under(loc))
+                    };
+                    if !self.surface_supports_tablet_tool(&target, &tool)
                         && let Some(ptr_btn) = fallback_btn
                     {
-                        self.tablet_pointer_fallback
-                            .emulated_buttons
-                            .insert(ptr_btn);
+                        let entry = self
+                            .tablet_pointer_fallback
+                            .tools
+                            .entry(tool_desc)
+                            .or_default();
+                        entry.tablet = Some(TabletDescriptor::from(&event.device()));
+                        entry.emulated_buttons.insert(ptr_btn);
                         crate::keybind_dispatcher::process_pointer_button_event(
                             self,
                             ptr_btn,
@@ -523,16 +683,10 @@ impl KomaState {
                     }
                 }
                 ButtonState::Released => {
-                    if let Some(ptr_btn) = fallback_btn
-                        && self
-                            .tablet_pointer_fallback
-                            .emulated_buttons
-                            .remove(&ptr_btn)
-                    {
-                        crate::keybind_dispatcher::process_pointer_button_event(
-                            self,
+                    if let Some(ptr_btn) = fallback_btn {
+                        self.release_fallback_button_for_tool(
+                            &tool_desc,
                             ptr_btn,
-                            ButtonState::Released,
                             time,
                             is_bare_metal_tty,
                         );
