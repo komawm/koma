@@ -951,7 +951,7 @@ impl KomaState {
     /// `MoveWindowGrab`/`ResizeWindowGrab` owns the pointer, or when an open `special:<name>`
     /// overlay owns the visible stack and the hit window belongs to another workspace. Identity is
     /// checked before any mutation, so motion inside the already-focused window is a no-op.
-    fn follow_pointer_focus(
+    pub(crate) fn follow_pointer_focus(
         &mut self,
         hit: Option<&PointerHitTarget>,
         global_pos: Point<f64, Logical>,

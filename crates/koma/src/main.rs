@@ -131,6 +131,8 @@ mod stall;
 #[cfg(feature = "smithay-winit")]
 mod state;
 #[cfg(feature = "smithay-winit")]
+mod tablet;
+#[cfg(feature = "smithay-winit")]
 mod xwayland_satellite;
 
 mod cli;

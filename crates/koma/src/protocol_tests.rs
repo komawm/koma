@@ -7458,6 +7458,7 @@ mod dnd_tests {
 }
 
 mod kom_0072;
+mod tablet;
 
 #[test]
 fn issue_118_fullscreen_window_is_configured_to_the_full_output_without_border_inset() {

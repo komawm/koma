@@ -2870,7 +2870,7 @@ fn dispatch_output_frame_callbacks(state: &KomaState, output: &Output, refresh_i
 fn process_tty_input_event<B>(state: &mut KomaState, event: InputEvent<B>)
 where
     B: InputBackend + 'static,
-    B::Device: 'static,
+    B::Device: smithay::backend::input::Device + 'static,
 {
     match event {
         InputEvent::Keyboard { event } => {
@@ -2894,17 +2894,17 @@ where
 
         // Drawing tablets (e.g. Wacom CTL-472 / OpenTabletDriver) & touchscreens
         InputEvent::PointerMotionAbsolute { event } => {
-            let rect = state
-                .focused_output()
-                .or_else(|| state.all_outputs().into_iter().next())
-                .map(|out| state.output_logical_rect(&out))
-                .unwrap_or_else(|| smithay::utils::Rectangle::from_size((1920, 1080).into()));
-            let local_pos: Point<f64, _> = event.position_transformed(rect.size);
-            let global_pos: Point<f64, _> = (
-                local_pos.x + f64::from(rect.loc.x),
-                local_pos.y + f64::from(rect.loc.y),
-            )
-                .into();
+            let global_pos = state
+                .resolve_tablet_position::<B, _>(&event)
+                .unwrap_or_else(|| {
+                    let rect = smithay::utils::Rectangle::from_size((1920, 1080).into());
+                    let local_pos: Point<f64, _> = event.position_transformed(rect.size);
+                    (
+                        local_pos.x + f64::from(rect.loc.x),
+                        local_pos.y + f64::from(rect.loc.y),
+                    )
+                        .into()
+                });
             state.handle_pointer_absolute_motion(global_pos, event.time());
         }
 
@@ -2976,11 +2976,20 @@ where
             state.handle_touch_cancel();
         }
 
-        InputEvent::TabletToolAxis { .. }
-        | InputEvent::TabletToolProximity { .. }
-        | InputEvent::TabletToolTip { .. }
-        | InputEvent::TabletToolButton { .. } => {
-            state.notify_user_activity();
+        InputEvent::TabletToolProximity { event } => {
+            state.handle_tablet_tool_proximity::<B>(event, true);
+        }
+
+        InputEvent::TabletToolAxis { event } => {
+            state.handle_tablet_tool_axis::<B>(event, true);
+        }
+
+        InputEvent::TabletToolTip { event } => {
+            state.handle_tablet_tool_tip::<B>(event, true);
+        }
+
+        InputEvent::TabletToolButton { event } => {
+            state.handle_tablet_tool_button::<B>(event, true);
         }
 
         _ => {}
@@ -3000,6 +3009,10 @@ fn handle_libinput_device_event(state: &mut KomaState, event: &InputEvent<Libinp
             {
                 dev.led_update(keyboard.led_state().into());
             }
+            if dev.has_capability(DeviceCapability::TabletTool) {
+                let desc = smithay::input::tablet::TabletDescriptor::from(&dev);
+                state.handle_tablet_device_added(&desc);
+            }
             if let Some(ActiveBackend::Tty(tty)) = state.backend.as_mut()
                 && !tty.libinput_devices.contains(&dev)
             {
@@ -3007,6 +3020,12 @@ fn handle_libinput_device_event(state: &mut KomaState, event: &InputEvent<Libinp
             }
         }
         InputEvent::DeviceRemoved { device } => {
+            if device.has_capability(DeviceCapability::TabletTool) {
+                let desc = smithay::input::tablet::TabletDescriptor::from(device);
+                let time =
+                    smithay::backend::input::InputTime::from_millis(state.elapsed_ms() as u32);
+                state.handle_tablet_device_removed(&desc, time, true);
+            }
             if let Some(ActiveBackend::Tty(tty)) = state.backend.as_mut() {
                 tty.libinput_devices.retain(|d| d != device);
             }
@@ -3050,6 +3069,7 @@ fn probe_libinput_device(
             .contains(SendEventsMode::DISABLED_ON_EXTERNAL_MOUSE),
         is_trackball: false,
         is_trackpoint: false,
+        is_tablet_tool: device.has_capability(DeviceCapability::TabletTool),
     }
 }
 
@@ -3064,11 +3084,18 @@ fn configure_libinput_device(
     };
 
     let probe = probe_libinput_device(device);
-    if !probe.is_pointer {
+    if !probe.is_pointer && !probe.is_tablet_tool {
         return;
     }
 
     let eff = koma_lua::schema::resolve_effective_libinput_settings(input, devices, &probe);
+
+    if let Some(left) = eff.left_handed {
+        let _ = device.config_left_handed_set(left);
+    }
+    if !probe.is_pointer {
+        return;
+    }
 
     if let Some(speed) = eff.accel_speed {
         let _ = device.config_accel_set_speed(speed);
@@ -3081,9 +3108,6 @@ fn configure_libinput_device(
     }
     if let Some(natural) = eff.natural_scroll {
         let _ = device.config_scroll_set_natural_scroll_enabled(natural);
-    }
-    if let Some(left) = eff.left_handed {
-        let _ = device.config_left_handed_set(left);
     }
     if let Some(middle) = eff.middle_emulation {
         let _ = device.config_middle_emulation_set_enabled(middle);
