@@ -100,6 +100,10 @@ impl KomaState {
         if rows.is_empty() {
             return;
         }
+        self.release_all_tablet_pointer_fallback_buttons(
+            smithay::backend::input::InputTime::now(),
+            self.is_bare_metal_tty(),
+        );
         self.keybind_overlay = Some(KeybindOverlay {
             output: self
                 .focused_output_name

@@ -105,6 +105,7 @@ use smithay::{
         },
         shm::ShmState,
         single_pixel_buffer::SinglePixelBufferState,
+        tablet_manager::TabletManagerState,
         viewporter::ViewporterState,
         virtual_keyboard::VirtualKeyboardManagerState,
         virtual_pointer::VirtualPointerManagerState,
@@ -858,6 +859,8 @@ pub struct KomaState {
     #[allow(dead_code)]
     pub pointer_gestures_state: PointerGesturesState,
     #[allow(dead_code)]
+    pub tablet_manager_state: TabletManagerState,
+    #[allow(dead_code)]
     pub cursor_shape_manager_state: CursorShapeManagerState,
     #[allow(dead_code)]
     pub dmabuf_state: DmabufState,
@@ -925,6 +928,8 @@ pub struct KomaState {
     pub active_touch_emulation: Option<ActiveTouchEmulation>,
     /// Physical touch slots currently pressed on `seat0`, kept disjoint from emulated slots.
     pub active_physical_touch_slots: std::collections::BTreeSet<u32>,
+    /// Emulated `wl_pointer` buttons held by drawing tablet fallback mode.
+    pub tablet_pointer_fallback: crate::tablet::TabletPointerFallbackState,
     /// Set when `SeatHandler::focus_changed` runs while `SeatHandle::Pointer` is locked
     /// (e.g. `PopupPointerGrab::unset` -> `unset_keyboard_grab` -> `keyboard.set_focus`) so
     /// pointer constraint reconciliation runs immediately once the outer pointer call exits.
@@ -1067,6 +1072,7 @@ impl KomaState {
             InputMethodManagerState::new::<Self, _>(&display_handle, client_is_unrestricted);
 
         let pointer_gestures_state = PointerGesturesState::new::<Self>(&display_handle);
+        let tablet_manager_state = TabletManagerState::new::<Self>(&display_handle);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let dmabuf_state = DmabufState::new();
         let viewporter_state = ViewporterState::new::<Self>(&display_handle);
@@ -1163,6 +1169,7 @@ impl KomaState {
             security_context_state,
             virtual_keyboard_state,
             pointer_gestures_state,
+            tablet_manager_state,
             cursor_shape_manager_state,
             dmabuf_state,
             viewporter_state,
@@ -1213,6 +1220,7 @@ impl KomaState {
             dnd_drag: None,
             active_touch_emulation: None,
             active_physical_touch_slots: std::collections::BTreeSet::new(),
+            tablet_pointer_fallback: crate::tablet::TabletPointerFallbackState::default(),
             pending_pointer_constraint_break: false,
             output_layout: OutputLayout::new(),
             output_workspaces: HashMap::new(),
@@ -2670,6 +2678,7 @@ impl KomaState {
         if let Some(touch) = self.touch() {
             touch.cancel(self);
         }
+        self.clear_tablet_inputs_for_lock(now_input);
         self.with_keyboard_dispatch(|state, keyboard| {
             let serial = SERIAL_COUNTER.next_serial();
             keyboard.set_focus(state, None, serial);

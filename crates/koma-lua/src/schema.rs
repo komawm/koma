@@ -816,6 +816,7 @@ pub struct LibinputDeviceProbe {
     pub supports_disabled_on_external_mouse: bool,
     pub is_trackball: bool,
     pub is_trackpoint: bool,
+    pub is_tablet_tool: bool,
 }
 
 impl LibinputDeviceProbe {
@@ -860,7 +861,7 @@ pub fn resolve_effective_libinput_settings(
     devices: &[DeviceOverrideSpec],
     probe: &LibinputDeviceProbe,
 ) -> EffectiveLibinputSettings {
-    if !probe.is_pointer {
+    if !probe.is_pointer && !probe.is_tablet_tool {
         return EffectiveLibinputSettings::default();
     }
 
@@ -872,6 +873,15 @@ pub fn resolve_effective_libinput_settings(
                 .iter()
                 .find(|d| !d.name.is_empty() && d.name.eq_ignore_ascii_case(&probe.name))
         });
+
+    if probe.is_tablet_tool && !probe.is_pointer {
+        return EffectiveLibinputSettings {
+            left_handed: dev_override
+                .and_then(|d| d.left_handed)
+                .or(input.tablet.left_handed),
+            ..EffectiveLibinputSettings::default()
+        };
+    }
 
     let override_accel_speed = dev_override
         .and_then(|d| d.accel_speed.or(d.sensitivity))
@@ -1844,6 +1854,7 @@ mod tests {
             supports_disabled_on_external_mouse: true,
             is_trackball: false,
             is_trackpoint: false,
+            is_tablet_tool: false,
         }
     }
 
@@ -2058,6 +2069,42 @@ mod tests {
         assert_eq!(res_mouse.accel_speed, Some(0.4));
         assert_eq!(res_mouse.click_method, None);
         assert_eq!(res_mouse.dwt, None);
+
+        // 6. Tablet tool device inherits input.tablet.left_handed and allows per-device override
+        let tablet_probe = LibinputDeviceProbe {
+            name: "OpenTabletDriver Virtual Artist Tablet".to_owned(),
+            vendor_id: 0x056a,
+            product_id: 0x037a,
+            is_pointer: false,
+            is_tablet_tool: true,
+            ..LibinputDeviceProbe::default()
+        };
+        let mut tablet_cfg = InputConfigSpec::default();
+        tablet_cfg.tablet.left_handed = Some(true);
+        let res_tablet = resolve_effective_libinput_settings(&tablet_cfg, &[], &tablet_probe);
+        assert_eq!(res_tablet.left_handed, Some(true));
+        assert!(!res_tablet.is_touchpad);
+
+        let tablet_override = [DeviceOverrideSpec {
+            name: "opentabletdriver virtual artist tablet".to_owned(),
+            left_handed: Some(false),
+            ..DeviceOverrideSpec::default()
+        }];
+        let res_tablet_override =
+            resolve_effective_libinput_settings(&tablet_cfg, &tablet_override, &tablet_probe);
+        assert_eq!(res_tablet_override.left_handed, Some(false));
+
+        // 7. Non-pointer, non-tablet device (e.g. keyboard) returns defaults
+        let kbd_probe = LibinputDeviceProbe {
+            name: "AT Translated Set 2 keyboard".to_owned(),
+            is_pointer: false,
+            is_tablet_tool: false,
+            ..LibinputDeviceProbe::default()
+        };
+        assert_eq!(
+            resolve_effective_libinput_settings(&tablet_cfg, &[], &kbd_probe),
+            EffectiveLibinputSettings::default()
+        );
     }
 
     #[test]
